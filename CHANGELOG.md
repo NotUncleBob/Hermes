@@ -11,6 +11,96 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep a requested SDR stream in SDR when the login screen hands a Hermes-KMS display to KDE Plasma.
+- Let the installer replace same-base Fedora Hermes-KMS packages with local RPMs built from the selected development commit, including the optional broker when installed.
+
+### Added
+
+- The Home dashboard can show the last minute of outgoing video bandwidth for each active stream. The graph is off by default and remembers the browser's preference.
+- Show active streams, cached host hardware readings, Hermes uptime, and recent stream history for paired devices on Home. Active clients can show codec and reported transport metrics.
+- Offer an opt-in Hermes-KMS build from upstream `main` while keeping the published driver release as the installer default.
+
+### Fixed
+
+- Keep the current Web UI page open when its navigation link is selected again.
+- Keep GPU and memory meter fills visible in the dashboard's light theme.
+- Load the Hermes logo from the packaged Web UI assets on the dashboard, sign-in, and first-run pages.
+- Check the Hermes-KMS host render node for pre-login readiness and offer the existing read-only host access setup as an installer option for existing installations (#191).
+- A Detached Plasma desktop no longer starts a second, locked KDE Wallet daemon on the user's wallet files. Apps there asked for the wallet password, two daemons wrote one wallet file, and a browser told its key was empty could replace it, leaving the main desktop's browser unable to read its saved passwords. Apps in a Detached desktop now use the host's wallet daemon, which is already unlocked; a Detached desktop starts its own only when the host runs none (from PunkUnity).
+- Hermes no longer logs an error for each Hermes-KMS session card it can't open while looking for displays. Those cards are root-only until a session is given one, so the skip is logged at debug level (from PunkUnity).
+- Configure read-only Hermes-KMS host access for opt-in pre-login streaming, report known Secure Boot signing blockers, and refresh stale Fedora boot images after Hermes-KMS setup.
+- Preserve existing app cover art when the image download fails or returns an incomplete response.
+
+### Changed
+
+- Draw solid bandwidth traces, mark sampling gaps, and highlight client-reported video frame loss.
+- Redesign the Hermes Web UI across the dashboard, applications, pairing, configuration, diagnostics, and sign-in pages with responsive layouts, platform-specific Hestia links, and current documentation links.
+- Keep the mobile Web UI header on one line with a compact theme control and collapsible navigation.
+- Use a landscape tablet icon and distinct device colors in the Paired devices list.
+- Refine the Web UI with tinted cards, a purple-to-blue header, and colored icons. Add space above readiness alerts and remove external-link arrows.
+- Label the pairing and client permissions tab Device Management.
+
+## [0.8.0] - 2026-12-01
+
+### Security
+These are the fixes for
+[GHSA-wcxq-hwpx-9vwj](https://github.com/MrOz59/Hermes/security/advisories/GHSA-wcxq-hwpx-9vwj).
+Every earlier release is affected, and so is every nightly built before it.
+
+- Control-stream packets are checked against the bytes that arrived (from
+  PunkUnity). A packet shorter than its 2-byte type made Hermes read past it
+  and could end the process (the same bug as Sunshine's GHSA-c428-87f8-rrv5),
+  and an encrypted message whose header claimed more bytes than were received
+  was read up to 64 KB past the packet (as Wolf fixed in November). Legacy
+  (unencrypted control stream) input trusted its length the same way, a
+  negative one included. All three are now dropped with a warning, as are
+  loss statistics, reference-frame invalidations and server commands shorter
+  than their fields, which were read past the message.
+- Input packets are size-checked before Hermes reads them (from PunkUnity). A
+  paired client could send a packet shorter than the structure its type names,
+  or a declared size beyond the bytes received, and Hermes read past it and
+  batched into it, writing past the buffer; a keyboard-text packet's declared
+  length was trusted the same way (the same bugs as Sunshine's
+  GHSA-26q2-58j6-qmvv and GHSA-6w33-pjh7-p77c). The check runs before the
+  per-client permission check, which read the packet's type first. Malformed
+  packets are dropped with a warning.
+- Hermes removes the Qt, GTK, GIO and GdkPixbuf module-path variables from its
+  environment at startup when it runs with its file capability (from
+  PunkUnity). The tray initializes Qt, which loads plugins from those paths,
+  so whoever set Hermes' environment could run code with CAP_SYS_ADMIN (the
+  same issue as Sunshine's GHSA-fp6g-27w5-489j). Apps Hermes starts don't
+  inherit those variables either; desktop sessions normally don't set them.
+- The tray icon is drawn by `hermes-tray`, a program of its own that Hermes
+  starts without its capabilities, and Hermes no longer links Qt. Removing
+  the module-path variables was not enough: with the GTK platform theme, Qt
+  initializes GTK, and GTK loads the modules that the session's XSETTINGS or
+  `settings.ini` name, by absolute path, which any process of the user can
+  choose. The tray reads what to show from the local API
+  (`GET /api/tray/status`) with the token the Game Mode console uses, and its
+  menu calls the same API. Menu, icons and notifications are unchanged. A
+  tray that crashes no longer takes Hermes with it and is started again, and
+  one started before the desktop's panel is up retries for a couple of
+  minutes instead of giving up. `POST /api/quit` takes
+  `{"stop_service": true}`, which the tray's Quit sends.
+- A PIN typed on the pairing page goes to the device it was meant for (from
+  PunkUnity). Hermes gave it to whichever request was waiting first, so a
+  second device pairing at the same moment could receive it (the same issue as
+  Sunshine's GHSA-36ff-frg7-492f). The page now lists the waiting requests with
+  their name and address and sends the PIN for the one picked (`request_id`,
+  from the new `GET /api/pin/pending`); the Game Mode console sends the one it
+  shows. Moonlight-based clients share a client ID, so a request still waiting
+  for its PIN is only replaced or cancelled (the unauthenticated `/unpair`) from
+  the same address, for two minutes, after which a device that gave up no
+  longer keeps others from pairing. Neither the page nor Game Mode moves the
+  PIN to a request that took the place of the one shown: the user picks it
+  again, with Game Mode now showing its address too.
+- `POST /api/quit` requires `Content-Type: application/json`, like every other
+  state-changing web API call, so a form posted from another page on the host
+  (another port is the same site, which the SameSite cookie allows) cannot
+  stop Hermes. The web UI already sends it.
+
 ### Added
 - A Rust 2024 Cargo workspace with C++26 module interop and browser WebAssembly
   build and test targets for contributors.
@@ -99,6 +189,13 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   gamepad, so a game reading that gamepad as well got every press twice; with
   this on, games see Steam Input's controller alone. A game run without Steam
   Input then has no controller.
+- An app that runs in an isolated session on a Hermes-KMS card (Gamescope,
+  or an isolated KWin desktop) gets an SDR monitor when the client asks for
+  SDR. The session card advertised HDR whenever Hermes-KMS was loaded with
+  `hdr_enable`, so Gamescope with Steam turned HDR on even with the client's
+  HDR off. Hermes now connects that output with Hermes-KMS's SDR-only flag
+  (uapi 15); with an older Hermes-KMS it connects the output as before and
+  logs that it could not.
 - Per-app "Force this Virtual Display setting" (`force-virtual-display`).
   Hestia's "Use Virtual Display" now does what it says: its on or off wins
   over the app's "Create a Virtual Display" (formerly "Always create"), which
@@ -118,6 +215,8 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   apply, and who decided, so Hestia can say when a host app overrides it.
 
 ### Changed
+- The package install messages and the libvirtualhid merge handoff are in
+  English; they were in Portuguese.
 - Record the modularization dependency/lifecycle baseline and enable existing
   host/package checks for the dedicated modularization workstream.
 - Use Hermes names for web/tray icon assets, stylesheet, restart/quit translation
@@ -148,6 +247,23 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   calls `localhost`.
 
 ### Fixed
+- A launch onto the host desktop (layout extend, mirror, primary or exclusive)
+  while nobody is logged into a desktop now says so and suggests a Detached
+  app, instead of "Virtual display setup failed"; the log no longer calls an
+  SSH login an unlocked graphical session.
+- Commands Hermes starts inside a Detached (KWin virtual) desktop get the
+  client's size, refresh rate and name (HERMES_CLIENT_*, APOLLO_CLIENT_*,
+  SUNSHINE_CLIENT_*), as on the host desktop. The Gamescope app run there
+  used 1280x800 and showed a 16:10 picture between black bars.
+- Programs in a Detached (KWin virtual) desktop may block sleep and hold a
+  power profile, as in a login session (polkit rule
+  11-hermes-detached-allow.rules). Launch wrappers such as CachyOS'
+  game-performance no longer stop the game from starting there, and switch
+  to the performance profile while it runs.
+- In a Detached (KWin virtual) desktop, a game launched through CachyOS'
+  game-performance starts even where polkit would refuse its sleep block or
+  power profile: a stand-in runs the real wrapper when allowed, and the game
+  alone otherwise, saying why.
 - The Gamescope Steam Session app starts in an isolated session (from
   PunkUnity). It failed with error 503 ("Compositor exited before scanout
   became ready") for two reasons. Hermes stops the desktop's Steam before an
@@ -2378,7 +2494,9 @@ run `scripts/bump-version.sh <major|minor|patch>` — it moves everything under
   host with low-latency virtual displays via Hermes-KMS (zero-copy DRM/KMS),
   EVDI still supported, and Hestia/Moonlight/Artemis protocol compatibility.
 
-[Unreleased]: https://github.com/MrOz59/Hermes/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/MrOz59/Hermes/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/MrOz59/Hermes/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/MrOz59/Hermes/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/MrOz59/Hermes/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/MrOz59/Hermes/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MrOz59/Hermes/compare/v0.4.1...v0.5.0

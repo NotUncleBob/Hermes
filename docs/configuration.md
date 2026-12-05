@@ -1465,6 +1465,12 @@ it in the session. This mode isolates displays and input. It does
 not isolate files, and is only appropriate where every client is
 already trusted with the host account.
 
+The current Detached Plasma route is a distinct case. It starts a private
+D-Bus session while continuing to use the same account's home and settings.
+Builds with the wallet bridge selectively forward KDE Wallet requests to
+the host daemon when available. See [Detached Plasma and isolated sessions](detached-sessions.md)
+for the display, audio, input, and file-sharing boundaries.
+
 <b>With the session broker</b>, each paired client is given a Unix
 account of its own - <code>hermes-s01</code> upwards, derived from a
 slot and never from anything the client sent - and the session runs
@@ -1692,6 +1698,10 @@ Its frames are copied through system memory rather than exported as
 DMA-BUFs. It needs KWin and Plasma 6, plasma-wayland-protocols at
 build time, and <code>dbus-run-session</code>. PowerDevil does not
 run inside it, so the host's alone manages the monitors and sleep.
+Apps in it that ask for a password use the host's KDE Wallet (or other
+Secret Service) daemon, already unlocked at login, instead of starting
+a second, locked one on the same wallet files; only when the host runs
+none does the desktop start its own.
 It runs the app's command, if any, inside the desktop.
 If it cannot start, the error names the reason and suggests
 <code>weston</code> as a fallback.
@@ -1721,6 +1731,36 @@ up to 0.3.2 marked two and the larger won.
     </tr>
   </tbody>
 </table>
+
+### hermes_kms_detached_drm
+
+Try the experimental KWin DRM backend for each new Detached Plasma desktop.
+This requires `virtual_display_backend = hermes_kms`,
+`hermes_kms_isolated_sessions = enabled`, and
+`hermes_kms_session_compositor = plasma`. Start the same Detached app tile.
+
+The desktop draws on the host GPU and presents to its own Hermes-KMS card.
+Hermes captures that card and keeps input on the private KWin socket. For HDR,
+the card must expose HDR and a driver that reports the color of each captured
+frame (Hermes-KMS UAPI 14). If DRM startup or scanout verification fails,
+Hermes cleans up the attempt and starts a Detached SDR desktop.
+
+The default is `disabled`. Use `hermes_kms_detached_drm = enabled` to try it.
+Quit the Detached desktop and start a fresh one to change its HDR setting.
+
+### hermes_kms_detached_drm_preload
+
+Absolute path to the Hermes-KMS GPU pairing library used by the private KWin
+process. It defaults to `/usr/lib/hermes-kms/libhermes-kms-gpu-pair.so`, from
+Hermes-KMS's `hermes-kms-compositor` package.
+Set this to the built library's path when testing an unpackaged copy.
+
+### hermes_kms_detached_drm_launcher
+
+Absolute path to Hermes-KMS's `hermes-kms-kwin`, which starts the private KWin
+on the desktop's card with the GPU pairing library. It defaults to
+`/usr/lib/hermes-kms/hermes-kms-kwin`, from the same package. If the library or
+the launcher is missing, Hermes starts a Detached SDR desktop instead.
 
 ### isolation_method
 
@@ -2741,6 +2781,19 @@ encoding.
     </tr>
   </tbody>
 </table>
+
+### hevc_hdr10plus
+
+Enable **HEVC HDR10+ (experimental)** in the Advanced tab or set `hevc_hdr10plus = enabled`.
+The default is `disabled`.
+Hermes needs Linux, Hermes-KMS capture of a 10-bit PQ virtual display, VAAPI HEVC Main10 encoding and
+OpenGL 4.3 on the encoding GPU. Use the virtual display's native resolution. Select HDR and HEVC in
+Hestia. Hestia requests dynamic metadata only when the active Android display and the selected decoder
+both advertise HDR10+.
+
+Hermes derives metadata from each captured picture and records the first HDR10+ picture in the host log.
+Hestia records the request and receipt of dynamic metadata in the stream report. An eligible HDR10
+stream can still play when this experimental path is unavailable. The statistics readback can add latency.
 
 ### av1_mode
 

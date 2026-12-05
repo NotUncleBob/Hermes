@@ -6,6 +6,7 @@
 
 // standard includes
 #include <bitset>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -388,6 +389,10 @@ namespace platf {
   struct avcodec_encode_device_t: encode_device_t {
     void *data {};
     AVFrame *frame {};
+    // Complete registered T.35 payload for the image currently in frame.
+    std::vector<std::uint8_t> hdr10plus;
+
+    virtual bool enable_hdr10plus() { return false; }
 
     int convert(platf::img_t &img) override {
       return -1;
@@ -778,7 +783,8 @@ namespace platf {
     }
   };
 
-  bool send_batch(batched_send_info_t &send_info);
+  /// Return the number of datagrams accepted by the socket.
+  std::size_t send_batch(batched_send_info_t &send_info);
 
   struct send_info_t {
     const char *header;

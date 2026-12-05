@@ -29,6 +29,7 @@ namespace config {
 
     int hevc_mode;
     int av1_mode;
+    bool hevc_hdr10plus;  // Experimental HDR10+ with Linux Hermes-KMS and VAAPI.
 
     int min_threads;  // Minimum number of threads/slices for CPU encoding
     int default_scale_factor;  // Host-side default resolution scale factor in percent; 100 = unchanged.
@@ -64,6 +65,9 @@ namespace config {
     bool hermes_kms_isolated_sessions;
     std::string gamescope_backend;
     std::string hermes_kms_session_compositor;
+    bool hermes_kms_detached_drm;
+    std::string hermes_kms_detached_drm_preload;
+    std::string hermes_kms_detached_drm_launcher;
     std::string isolation_method;
 
     struct dd_t {

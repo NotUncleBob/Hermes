@@ -636,4 +636,389 @@ fi
 [ ! -e "$workdir/nightly-after-api-failure" ]
 [ ! -e "$workdir/asked-after-api-failure" ]
 
+# Pre-login setup is optional and stages only a read-only host render rule.
+(
+  DRY_RUN=1
+  ASSUME_YES=1
+  kms_ready=1
+  as_root() { touch "$workdir/unexpected-prelogin-command"; }
+  setup_prelogin >/dev/null
+  [ "$did_prelogin" = 0 ]
+  [ ! -e "$workdir/99-hermes-kms-prelogin-access.rules" ]
+
+  configure_prelogin_render_access >/dev/null
+  rule="$workdir/99-hermes-kms-prelogin-access.rules"
+  [ "$(grep -c '^ACTION' "$rule")" -eq 2 ]
+  [ "$(grep -c 'ATTRS{hermes_kms_access_uid}=="", GROUP:="hermes-kms-prelogin", MODE:="0640"$' "$rule")" -eq 2 ]
+  grep -Fq 'ATTRS{hermes_kms_role}=="host"' "$rule"
+  grep -Fq 'DEVPATH=="*/platform/hermes-kms/drm/renderD*", ATTRS{hermes_kms_role}=="general"' "$rule"
+)
+[ ! -e "$workdir/unexpected-prelogin-command" ]
+
+# The access-only entrypoint uses the same rule without installer preflight.
+(
+  output="$workdir/prelogin-access-only"
+  id() {
+    case "$1" in
+      -u) printf '%s\n' 1000 ;;
+      -un) printf '%s\n' hermes-test ;;
+      *) return 1 ;;
+    esac
+  }
+  preflight() { exit 1; }
+  as_root() { exit 1; }
+  trap cleanup EXIT
+  main --prelogin-access --dry-run > "$output" 2>&1
+  grep -Fq 'read-only access to the Hermes-KMS host render node' "$output"
+  [ -f "$workdir/99-hermes-kms-prelogin-access.rules" ]
+)
+
+# The pre-login CLI returns 1 when a valid enable is pending a reboot. Keep
+# going only when systemd confirms that the boot unit and lingering are set.
+for scenario in ready pending failed signing-blocked; do
+  (
+    kms_ready=1
+    did_prelogin=0
+    need_reboot=0
+    notes=()
+    XDG_CONFIG_HOME="$workdir/prelogin-$scenario"
+    actions="$workdir/prelogin-actions-$scenario"
+    ask() { return 0; }
+    kms_secure_boot_problem() {
+      [ "$scenario" = signing-blocked ] || return 1
+      printf '%s\n' 'The installed driver is unsigned.'
+    }
+    configure_prelogin_render_access() { printf '%s\n' access >> "$actions"; }
+    refresh_kms_boot_image() { printf '%s\n' initramfs >> "$actions"; }
+    hermes() {
+      case "$1" in
+        --help) printf '%s\n' '--prelogin' ;;
+        --prelogin)
+          printf '%s\n' enable >> "$actions"
+          [ "$scenario" = ready ]
+          ;;
+      esac
+    }
+    systemctl() {
+      case "$*" in
+        '--user is-enabled --quiet hermes.service') [ "$scenario" = pending ] ;;
+        '--user cat hermes.service') printf '%s\n' 'WantedBy=default.target' ;;
+        *) return 1 ;;
+      esac
+    }
+    loginctl() { printf '%s\n' yes; }
+    as_root() { printf '%s\n' input >> "$actions"; }
+    setup_prelogin > /dev/null 2>&1
+    if [ "$scenario" = signing-blocked ]; then
+      [ ! -e "$actions" ]
+      [ "$did_prelogin" = 0 ]
+      [ "${#notes[@]}" -eq 1 ]
+      exit 0
+    fi
+    [ "$(head -n2 "$actions")" = $'access\ninitramfs' ]
+    [ "$(tail -n1 "$actions")" = enable ]
+    [ "$(config_value virtual_display_backend)" = hermes_kms ]
+    if [ "$scenario" = failed ]; then
+      [ "$did_prelogin" = 0 ]
+      [ "${#notes[@]}" -eq 1 ]
+    else
+      [ "$did_prelogin" = 1 ]
+      [ "$need_reboot" = 1 ]
+    fi
+  )
+done
+
+(
+  mokutil() { printf '%s\n' 'SecureBoot enabled'; }
+  modinfo() {
+    case "$2" in
+      filename) printf '%s\n' /test/hermes_kms.ko ;;
+      signer) return 0 ;;
+    esac
+  }
+  signing_problem=$(kms_secure_boot_problem)
+  grep -Fq 'installed Hermes-KMS module is unsigned' <<<"$signing_problem"
+  DRY_RUN=1
+  ! kms_secure_boot_problem
+)
+
+# Use temp files as stand-ins for the boot images. The working image must
+# survive a failed build or a replacement without the expected options.
+for scenario in matching no-driver refreshed wrong-options missing-driver failed-build; do
+  (
+    boot="$workdir/boot-$scenario"
+    mkdir -p "$boot"
+    image="$boot/initramfs-test.img"
+    options="$boot/hermes-kms.conf"
+    printf '%s\n' 'options hermes_kms session_devices=4' >"$options"
+    printf '%s\n' 'old options' >"$image"
+    if [ "$scenario" = matching ]; then
+      cp -- "$options" "$image"
+    fi
+    sudo() {
+      case "$1 $2 $3" in
+        'mktemp -d --') shift; command mktemp "$@" ;;
+        "lsinitrd -f $options") cat -- "$4" ;;
+        "lsinitrd $image ")
+          if [ "$scenario" != no-driver ]; then
+            printf '%s\n' 'usr/lib/modules/test/extra/hermes_kms.ko.xz'
+          fi
+          ;;
+        lsinitrd*)
+          if [ "$scenario" != missing-driver ]; then
+            printf '%s\n' 'usr/lib/modules/test/extra/hermes_kms.ko.xz'
+          fi
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    as_root() {
+      case "$1" in
+        dracut)
+          touch "$boot/built"
+          case "$scenario" in
+            failed-build) return 1 ;;
+            wrong-options) printf '%s\n' 'wrong options' >"$3" ;;
+            *) cp -- "$options" "$3" ;;
+          esac
+          ;;
+        chown | chcon) return 0 ;;
+        chmod | mv | rm) command "$@" ;;
+        *) return 1 ;;
+      esac
+    }
+    result=0
+    refresh_fedora_kms_image test "$image" "$options" >/dev/null 2>&1 || result=$?
+    case "$scenario" in
+      matching | no-driver) [ "$result" = 0 ] && [ ! -e "$boot/built" ] ;;
+      refreshed) [ "$result" = 0 ] && [ -e "$boot/built" ] && cmp -s -- "$options" "$image" ;;
+      *) [ "$result" = 1 ] && [ -e "$boot/built" ] && grep -Fxq 'old options' "$image" ;;
+    esac
+    ! compgen -G "$boot/.hermes-kms-initramfs.*" >/dev/null
+  )
+done
+
+# The stable package remains the default even when main source is available.
+# Selecting main bypasses the release lookup instead of falling back to it.
+for scenario in package main tag already-main; do
+  (
+    DRY_RUN=1
+    distro=fedora
+    distro_version=45
+    events="$workdir/kms-route-$scenario"
+    : >"$events"
+    ask() {
+      case "$1" in
+        'Install Hermes-KMS?' | 'Make Hermes-KMS Hermes'*) return 0 ;;
+        'Build Hermes-KMS from upstream main (experimental)?') [ "$scenario" = main ] ;;
+        'Build Hermes-KMS from its stable release tag?') [ "$scenario" = tag ] ;;
+        *) return 1 ;;
+      esac
+    }
+    keep_installed_kms_main() { [ "$scenario" = already-main ]; }
+    installed_package_version() { return 1; }
+    pkg_install() { :; }
+    release_assets() {
+      printf 'release\n' >>"$events"
+      if [ "$scenario" = package ]; then
+        printf '%s\n' 'https://example.test/hermes-kms-dkms-0.4.1-1.fc45.noarch.rpm'
+      fi
+    }
+    download_checked_kms() { printf 'checksum\n' >>"$events"; }
+    install_local_package() { printf 'package\n' >>"$events"; }
+    run() { printf '%s\n' "$*" >>"$events"; }
+    as_root() { printf '%s\n' "$*" >>"$events"; }
+    set_config() { :; }
+    install_kms >/dev/null 2>&1
+    case "$scenario" in
+      package) [ "$(cat "$events")" = $'release\nchecksum\npackage' ] ;;
+      main | tag)
+        ref=$KMS_DEVELOPMENT_BRANCH
+        if [ "$scenario" = tag ]; then ref=$KMS_RELEASE; fi
+        grep -Fq -- "--branch $ref " "$events"
+        grep -Fq 'dkms-install' "$events"
+        ! grep -Fxq 'package' "$events"
+        if [ "$scenario" = main ]; then ! grep -Fxq 'release' "$events"; fi
+        ;;
+      already-main) [ ! -s "$events" ] ;;
+    esac
+  )
+done
+
+(
+  DRY_RUN=0
+  distro=ubuntu
+  installed_package_version() { printf '0.4.1-1\n'; }
+  pkg_install() { exit 91; }
+  run() { exit 92; }
+  ! install_kms_from_source main >/dev/null 2>&1
+)
+
+(
+  DRY_RUN=0
+  distro=ubuntu
+  workdir="$workdir/kms-development"
+  source_dir="$workdir/Hermes-KMS"
+  expected_commit=0123456789abcdef0123456789abcdef01234567
+  installed_package_version() { return 1; }
+  pkg_install() { :; }
+  run() {
+    [ "$1" = git ] && [ "$2" = clone ]
+    mkdir -p "$source_dir/kernel/hermes-kms"
+    cat >"$source_dir/kernel/hermes-kms/hermes_kms.c" <<'EOF'
+#define HERMES_KMS_DRIVER_MAJOR 0
+#define HERMES_KMS_DRIVER_MINOR 5
+#define HERMES_KMS_DRIVER_PATCH 2
+EOF
+  }
+  git() { printf '%s\n' "$expected_commit"; }
+  as_root() {
+    [ "$*" = "make -C $source_dir dkms-install" ]
+    mkdir -p "$workdir/usr-src/hermes-kms-0.5.2"
+    cp -r "$source_dir/kernel" "$workdir/usr-src/hermes-kms-0.5.2/"
+  }
+  install_kms_from_source main >/dev/null
+  [ "$kms_expected_version:$broker_from_source:$kms_source_dir" = "0.5.2:1:$source_dir" ]
+  dkms() { printf 'hermes-kms/0.5.2, %s, x86_64: installed\n' "$(uname -r)"; }
+  verify_kms_installed >/dev/null
+  # The implementation was loaded from install.sh at the top of the file.
+  # shellcheck disable=SC2218
+  provenance=$(kms_main_provenance "$workdir/usr-src")
+  [ "$provenance" = "0.5.2 $expected_commit" ]
+
+  # The updater must stop before the release lookup even if main and the
+  # stable source tag advertise the same DKMS version.
+  kms_main_provenance() { printf '0.4.1 %s\n' "$expected_commit"; }
+  dkms() { printf 'hermes-kms/0.4.1, %s, x86_64: installed\n' "$(uname -r)"; }
+  kms_installed_version() { exit 93; }
+  release_assets() { exit 94; }
+  update_kms >/dev/null
+  [ "$kms_ready" = 1 ]
+)
+
+# Fedora's package-managed source path never erases the native driver before
+# a replacement is built. Verify failure and optional-broker behavior without
+# touching RPM, DKMS, or system files.
+for scenario in upgrade core-only dry-run mismatch build-fail downgraded package-rejected module-mismatch; do
+  (
+    distro=fedora
+    DRY_RUN=0
+    kms_expected_version=0.4.1
+    workdir="$workdir/fedora-source-$scenario"
+    src="$workdir/source"
+    events="$workdir/events"
+    expected_commit=0123456789abcdef0123456789abcdef01234567
+    new_version=0.4.1-90.git.123456789.0123456789ab.fc45
+    mkdir -p "$src/packaging/rpm"
+    : >"$events"
+    cat >"$src/packaging/rpm/hermes-kms.spec" <<'EOF'
+Release: 1%{?dist}
+%install
+%posttrans
+        if ! dkms build -m hermes-kms -v %{version} \
+             -k "$(uname -r)" ||
+           ! dkms install -m hermes-kms -v %{version} --force; then
+            echo no
+        fi
+EOF
+    if [ "$scenario" = dry-run ]; then DRY_RUN=1; fi
+    installed_package_version() {
+      if [ "$scenario" = core-only ] && [ "$1" = hermes-kms-seatd ]; then return 1; fi
+      if [ "$scenario" = mismatch ]; then printf '%s\n' 0.4.2-1.fc45
+      elif grep -Fxq transaction "$events"; then printf '%s\n' "$new_version"
+      else printf '%s\n' 0.4.1-1.fc45; fi
+    }
+    pkg_install() { [ "$*" = rpm-build ]; }
+    git() {
+      case "$3" in
+        show) printf '%s\n' 123456789 ;;
+        archive) printf 'archive\n' >>"$events" ;;
+        *) return 1 ;;
+      esac
+    }
+    rpm() {
+      case "$1" in
+        -q) printf '0\n' ;;
+        -qp) printf '%s\n' "$new_version" ;;
+        --eval) if [ "$scenario" = downgraded ]; then printf '%s\n' -1; else printf '1\n'; fi ;;
+        *) return 1 ;;
+      esac
+    }
+    run() {
+      case "$1" in
+        make)
+          [ "$*" = "make -C $src modules" ]
+          printf 'compile\n' >>"$events"
+          [ "$scenario" != build-fail ]
+          ;;
+        rpmbuild)
+          out="$workdir/hermes-kms-rpm/RPMS"
+          printf 'rpm-build\n' >>"$events"
+          grep -Fq 'dkms build --force' "$workdir/hermes-kms-rpm/SPECS/hermes-kms.spec"
+          grep -Fq '! hermes_kms_replacement_key_matches ||' "$workdir/hermes-kms-rpm/SPECS/hermes-kms.spec"
+          grep -Fq "$expected_commit" "$workdir/hermes-kms-rpm/SPECS/hermes-kms.spec"
+          touch "$out/hermes-kms-dkms-$new_version.noarch.rpm" "$out/hermes-kms-seatd-$new_version.noarch.rpm"
+          ;;
+        rpm)
+          [ "$2 $3" = '--checksig --nosignature' ]
+          printf 'digests\n' >>"$events"
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    install_local_package() {
+      if [ "$scenario" = package-rejected ]; then return 1; fi
+      if [ "$scenario" = core-only ]; then [ "$#" = 1 ] || return 86; else [ "$#" = 2 ] || return 87; fi
+      printf 'transaction\n' >>"$events"
+    }
+    modinfo() { printf '%s\n' /lib/modules/test/hermes_kms.ko.xz; }
+    cmp() { [ "$scenario" != module-mismatch ]; }
+    result=0
+    install_fedora_kms_source_packages "$src" "$expected_commit" >/dev/null 2>&1 || result=$?
+    case "$scenario" in
+      upgrade | core-only)
+        [ "$result" = 0 ]
+        [ "$(cat "$events")" = $'compile\narchive\nrpm-build\ndigests\ntransaction' ]
+        [ -n "$kms_fedora_broker_rpm" ]
+        ;;
+      dry-run) [ "$result" = 0 ] && [ ! -s "$events" ] ;;
+      mismatch) [ "$result" = 1 ] && [ ! -s "$events" ] ;;
+      build-fail) [ "$result" = 1 ] && [ "$(cat "$events")" = compile ] ;;
+      downgraded | package-rejected)
+        [ "$result" = 1 ] && ! grep -Fxq transaction "$events"
+        ;;
+      module-mismatch) [ "$result" = 1 ] && grep -Fxq transaction "$events" ;;
+    esac
+  )
+done
+
+# On a Fedora host with package-managed KMS, development-source dry runs
+# take the native RPM path instead of invoking the unmanaged install target.
+(
+  DRY_RUN=1
+  distro=fedora
+  installed_package_version() { printf '0.4.1-1.fc45\n'; }
+  pkg_install() { :; }
+  run() { [ "$1 $2" = 'git clone' ] && [ "$7" = main ]; }
+  as_root() { exit 92; }
+  install_kms_from_source main >"$workdir/fedora-managed-dry-run"
+  grep -Fq 'upgrade the installed core and any installed broker together' "$workdir/fedora-managed-dry-run"
+)
+
+# An already installed matching Fedora broker remains usable on a new
+# invocation even when the original cloned source/artifact has been cleaned up.
+(
+  distro=fedora
+  DRY_RUN=1
+  broker_from_source=1
+  kms_source_dir=""
+  kms_fedora_broker_rpm=""
+  installed_package_version() { printf '0.4.1-90.git.123456789.0123456789ab.fc45\n'; }
+  pkg_install() { :; }
+  as_root() { [ "$1 $2" = '/usr/lib/hermes-kms/hermes-kms-setup configure' ]; }
+  install_local_package() { exit 91; }
+  install_kms_broker >/dev/null
+  [ "$did_broker" = 1 ]
+)
+
 echo "Installer offline helper tests passed."

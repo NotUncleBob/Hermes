@@ -1,7 +1,7 @@
 # Getting Started
 
-Hermes is a Linux game-streaming host. The recommended way to run it is one of
-the packages built for each release — see [Binaries](#binaries).
+Install the Linux host, open the Web UI, and pair a client. For most supported
+hosts, start with the interactive installer below.
 
 > [!NOTE]
 > Hermes is developed on CachyOS with KDE Plasma (Wayland) on AMD, and that is
@@ -11,7 +11,132 @@ the packages built for each release — see [Binaries](#binaries).
 > what shares a verified code path but has never been run, and what is known
 > broken.
 
+## Install
+
+### Install with the script
+
+Use the script for an interactive setup on a supported Linux host. Run it in a
+terminal as the account that will run Hermes. The script asks for `sudo` when
+it needs to install packages or change system settings.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MrOz59/Hermes/main/scripts/install.sh | bash
+```
+
+The official script supports **x86_64 Arch/CachyOS, Ubuntu 24.04 or 26.04,
+and Fedora 43, 44 or 45** on systems with systemd. It needs `curl`, `sudo`, and
+`sha256sum`. Use the [image-based instructions](#image-based-distributions-bazzite-silverblue-steamos)
+for Bazzite, Silverblue, or SteamOS. You can
+[read the script on GitHub](https://github.com/MrOz59/Hermes/blob/main/scripts/install.sh)
+or [preview the commands](#update-preview-or-inspect) before installing.
+
+### What the installer does
+
+1. **Checks the host and installs Hermes.** It detects your distribution and
+   kernel, downloads the matching package from GitHub Releases, checks its
+   published SHA-256 digest, and installs it through your package manager.
+   It starts with the latest stable release. If the stable release exists
+   but lacks a package for your distribution release, the script asks before
+   using nightly. Failure to read release metadata stops that lookup.
+2. **Offers a virtual display driver.** Choose Hermes-KMS if you want its
+   virtual displays or plan to set up independent sessions or pre-login
+   streaming. For physical-display capture only, you can skip the driver and
+   any later EVDI offer. The script defaults to the pinned Hermes-KMS release
+   (`v0.4.1` currently), uses a matching native package where available, and
+   can offer a DKMS build of that exact release tag if the package is missing.
+   It checks that development headers match the running kernel. The prompt to
+   make Hermes-KMS your virtual-display backend controls whether Hermes
+   actually uses the installed driver. EVDI remains the default backend until
+   you select Hermes-KMS in the script or configuration. EVDI may be offered
+   separately via an existing AUR helper on Arch/CachyOS or APT on Ubuntu.
+   On Fedora, choose any EVDI package yourself.
+3. **Offers an experimental development driver build.** The separate
+   Hermes-KMS `main` question defaults to no and prints the exact commit
+   when used. This choice is independent of the Hermes release channel.
+   Support for existing packaged drivers is limited. On Fedora, the current
+   script can build local RPMs to replace the same base version and upgrade a
+   matching installed broker with the core. It checks that replacement is
+   compatible before invoking the package manager. The rebuild targets the running
+   kernel. On Arch/CachyOS and Ubuntu the unmanaged source path is refused
+   while the core or broker is package-managed. The tagged release is the
+   usual choice unless you need a fix from `main` or are testing the driver.
+4. **Offers independent sessions when Hermes-KMS is available.** For a
+   separate **KWin virtual desktop**, use KDE Plasma 6 on Wayland. The remote
+   session uses your own account, settings, and Steam library. This mode
+   requires neither patched Gamescope nor a private-seat broker. The separate
+   **Gamescope** prompt adds private DRM application sessions using Hermes’
+   patched Gamescope, seatd, PipeWire, and the Hermes-KMS seat broker. The
+   regular distribution Gamescope stays in place. Ubuntu 24.04 does not
+   support this patched Gamescope build. The Gamescope path can also offer
+   private devices, on-demand cards, or per-client Unix accounts. Leave
+   independent sessions off for an ordinary shared-desktop stream. See
+   [Detached sessions](detached-sessions.md) for the session modes and
+   their requirements.
+5. **Offers login-screen streaming.** This experimental opt-in configures
+   boot startup and the permissions needed to capture and control the login
+   screen. It requires Hermes-KMS and a greeter that lights the virtual
+   output. With SDDM the installer can offer to configure its Wayland greeter.
+   This is a separate choice from independent sessions. Review the
+   [pre-login requirements](#before-anyone-logs-in-experimental) before using it.
+6. **Enables the Hermes user service and prints a summary.** If Hermes was
+   already running, it asks before restarting it because a restart
+   disconnects clients. Keep the configuration backup path if the script
+   prints one. Review the summary for skipped options, DKMS or signing
+   warnings, and any reboot requirement.
+
+### Verify the setup
+
+1. If the installer requests a reboot, finish any Secure Boot signing or
+   Machine Owner Key (MOK) enrollment first. A module can compile successfully
+   and still be refused by the kernel if its signing key is not trusted.
+   Follow the [driver documentation](https://github.com/MrOz59/Hermes-KMS#build)
+   for your setup, then reboot before testing a new driver or private DRM seats.
+2. Check `systemctl --user status hermes` as the same account. Open
+   [the local Web UI](https://localhost:47990), create your credentials on
+   first use, and review the **Audio/Video** diagnostics.
+3. Pair a client such as [Hestia](/hestia/) and launch a short stream.
+   The installer can check the packages, service, and driver. Testing a stream
+   verifies capture, encoding, and input on your actual hardware. If you
+   enabled pre-login streaming, run `hermes --prelogin status` after reboot
+   and test with a paired client while the host is at its login screen.
+
+### Update, preview or inspect
+
+```bash
+# Print planned commands without installing packages or adjusting configuration.
+curl -fsSL https://raw.githubusercontent.com/MrOz59/Hermes/main/scripts/install.sh | bash -s -- --dry-run
+
+# Update Hermes and existing stack components through the stable channel.
+curl -fsSL https://raw.githubusercontent.com/MrOz59/Hermes/main/scripts/install.sh | bash -s -- --update
+
+# Show the current installer options.
+curl -fsSL https://raw.githubusercontent.com/MrOz59/Hermes/main/scripts/install.sh | bash -s -- --help
+```
+
+- Use `--nightly` for the rolling Hermes build. The Hermes-KMS release remains
+  pinned unless you separately choose a development build during interactive
+  installation.
+- Use `--yes` to take the default answer to every prompt. A run without a
+  terminal also uses defaults. The release Hermes-KMS install prompt defaults
+  to yes. Development builds, independent sessions, and pre-login setup
+  default to no.
+- Use `--update --dry-run` to preview an update. Update mode considers existing
+  components and can offer to repair a missing DKMS build. If your driver was
+  installed from `main`, rerun the interactive installer and choose its source
+  option to update that driver.
+- Use `--prelogin-access` on an existing pre-login setup to grant the Hermes
+  account read access to the existing Hermes-KMS host render node. This is
+  a targeted repair for an access warning, separate from setting up pre-login
+  streaming from scratch.
+- If GitHub rate-limits release lookups, retry later or provide a `GITHUB_TOKEN`
+  or `GH_TOKEN` for your own quota.
+
 ## Binaries
+
+Hermes is a Linux game-streaming host. The recommended way to run it is one of
+the packages built for each release — see [Binaries](#binaries).
+
+The script above selects and installs one of these packages for you.
 
 Packages are built in CI and published at
 [Releases](https://github.com/MrOz59/Hermes/releases):
@@ -45,7 +170,7 @@ compute capabilities 50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90,
 > Compute Capability to your GPU. Installing the CUDA toolkit yourself is only
 > necessary when building from source — a package already carries what it needs.
 
-## Install
+## Manual installation
 
 ### Arch / CachyOS
 
@@ -138,6 +263,10 @@ runs Hermes on a headless sway session, separate from the desktop; only the
 kernel module has to exist on the host. See `packaging/container/README.md`.
 
 ### The virtual display driver
+
+For the current installer and pinned driver release, see
+[What the installer does](#what-the-installer-does). The manual notes below also
+include compatibility information for Hermes 0.6.0.
 
 A virtual display needs a kernel module, installed separately from Hermes:
 
@@ -278,16 +407,27 @@ something on it is missing. What can be left is outside Hermes:
 2. **Input devices without a session.** Before login the seat belongs to the
    greeter, so the per-session grant to `/dev/uinput` does not reach Hermes:
    `sudo usermod -aG input $USER`, then reboot.
-3. **The virtual display without a session.** Hermes-KMS is the only virtual
-   display this has been run with, so set `virtual_display_backend =
-   hermes_kms`. `sudo /usr/lib/hermes-kms/hermes-kms-setup configure --user
-   auto` gives your user its device regardless of who is logged in; the helper
-   comes with the driver's optional broker (`hermes-kms-seatd-git`, or
-   `sudo make INSTALL_BROKER=1 dkms-install` from a clone).
+3. **The virtual display without a session.** Set `virtual_display_backend =
+   hermes_kms`. The account running Hermes needs read-only access to the
+   host render node before logind grants access to the active seat. The
+   installer's opt-in pre-login step grants that access through a dedicated
+   system group. For an existing installation, run the following from a Hermes
+   source checkout as the account running Hermes. The script uses sudo for the
+   group and udev rule.
+
+   ```bash
+   bash scripts/install.sh --prelogin-access
+   ```
+
+   Reboot so the user manager receives the new supplementary group. Run
+   `hermes --prelogin status` and check that the host render node is ready. The
+   optional private-seat broker configures separate session cards.
 
 `hermes --prelogin disable` goes back to starting Hermes with the graphical
 session, and turns lingering off again if `enable` was what turned it on. A
 unit of your own in `~/.config/systemd/user` is never replaced or removed.
+The host render grant is managed separately. To revoke it, have an administrator
+remove the account from `hermes-kms-prelogin`, then reboot.
 
 **Limits**
 
@@ -482,12 +622,12 @@ All shortcuts start with `Ctrl+Alt+Shift`, just like Moonlight.
 ### HDR Support
 Streaming HDR content is experimental.
 
-On a Hermes-KMS virtual display, HDR10 capture targets AMD through VAAPI (Intel shares the path but is untested) and
-NVIDIA through NVENC, by way of the CPU copy that backend always uses there. It needs `virtual_display_backend = hermes_kms`, Hermes-KMS
-v0.4.0 or newer loaded with `hdr_enable=1 color_depth=10`, HDR enabled for the virtual output in KDE, and HDR enabled
-in the client; EVDI has no HDR path. See [Hermes-KMS HDR10](hermes_kms_hdr.md).
+For a KDE Plasma Wayland virtual display, select the Hermes-KMS backend during
+host setup and use a driver that advertises HDR10 by default. Turn on HDR in
+Hestia RS on a compatible display. Hermes enables HDR on the virtual output
+before capture. AMD uses VAAPI and NVIDIA uses NVENC. See [Hermes-KMS HDR10](hermes_kms_hdr.md).
 
-* General HDR support information and requirements:
+* For physical display capture:
 
   * HDR must be activated in the host OS, which may require an HDR-capable display or EDID emulator dongle
     connected to your host PC.

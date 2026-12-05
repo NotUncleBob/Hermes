@@ -7,6 +7,7 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include <numeric>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <deque>
 #include <map>
 #include <limits>
@@ -58,6 +60,8 @@
 #include "process.h"
 #include "rtsp.h"
 #include "stream.h"
+#include "stream_history.h"
+#include "system_tray.h"
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
@@ -626,9 +630,9 @@ namespace confighttp {
    * @brief Send a response.
    * @param response The HTTP response object.
    * @param output_tree The JSON tree to send.
+   * @param headers Additional response headers.
    */
-  void send_response(resp_https_t response, const nlohmann::json &output_tree) {
-    SimpleWeb::CaseInsensitiveMultimap headers;
+  void send_response(resp_https_t response, const nlohmann::json &output_tree, SimpleWeb::CaseInsensitiveMultimap headers = {}) {
     headers.emplace("Content-Type", "application/json");
     headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
@@ -2452,6 +2456,7 @@ namespace confighttp {
       double gpu_mhz = -1;
       double vram_used_mib = -1;
       double ram_available_mib = -1;
+      double ram_total_mib = -1;
       long long net_errors = -1;  ///< Dropped or errored packets on the network cards since the last sample.
       long long udp_dropped = -1;  ///< UDP packets the kernel dropped for full buffers since the last sample.
     };
@@ -2498,7 +2503,12 @@ namespace confighttp {
       std::error_code ec;
       for (const auto &entry : fs::directory_iterator {dir, ec}) {
         const auto file = entry.path().filename().string();
-        if (file.starts_with("temp") && file.ends_with("_label") && read_word(entry.path()) == label) {
+        if (!file.starts_with("temp") || !file.ends_with("_label")) {
+          continue;
+        }
+        std::string name;
+        std::getline(std::ifstream {entry.path()}, name);
+        if (name == label) {
           const auto input = dir / (file.substr(0, file.size() - 6) + "_input");
           if (const auto value = read_number(input)) {
             return *value / 1000.0;
@@ -2562,6 +2572,7 @@ namespace confighttp {
     }
 
     std::string encode_card;  ///< The encoding GPU's sysfs device directory.
+    std::string encode_model;
 
     // gpu: also read the encoding GPU. Only while a stream is sampled: its
     // sysfs files and nvidia-smi wake a GPU that runtime PM has suspended,
@@ -2602,9 +2613,16 @@ namespace confighttp {
 
       // The encoding GPU, where its driver reports on it (amdgpu does).
       if (gpu && encode_card.empty()) {
-        const auto description = platf::encode_gpu_description();
+        const auto encoder = video::get_encoder_status().encoder;
+        auto description = encoder == "vaapi"sv ? platf::last_vaapi_encode_gpu() : std::string {};
+        if (description.empty()) {
+          description = platf::encode_gpu_description(encoder == "nvenc"sv);
+        }
         if (const auto space = description.find(' '); description.starts_with("/dev/dri/")) {
           encode_card = "/sys/class/drm/" + fs::path {description.substr(0, space)}.filename().string() + "/device";
+          if (const auto comma = description.find(", ", space); comma != std::string::npos && description.ends_with(')')) {
+            encode_model = description.substr(comma + 2, description.size() - comma - 3);
+          }
         }
       }
       if (gpu && !encode_card.empty()) {
@@ -2658,12 +2676,15 @@ namespace confighttp {
         }
       }
 
-      // Memory still available to programs.
+      // Total memory and memory still available to programs.
       {
         std::ifstream meminfo {"/proc/meminfo"};
         for (std::string key; meminfo >> key;) {
           long long kib;
           meminfo >> kib;
+          if (key == "MemTotal:") {
+            s.ram_total_mib = kib / 1024.0;
+          }
           if (key == "MemAvailable:") {
             s.ram_available_mib = kib / 1024.0;
             break;
@@ -2726,6 +2747,8 @@ namespace confighttp {
 
     std::mutex mutex;
     std::deque<sample_t> samples;
+    system_t latest_system;
+    std::string latest_gpu_model;
     constexpr std::size_t max_samples = 720;
 
     void record() {
@@ -2740,14 +2763,15 @@ namespace confighttp {
       // The /proc counters every time, so the changes they report span five
       // seconds even for the first sample of a stream; the GPU only while sampling.
       auto system = read_system(sampling);
-      if (!sampling) {
-        return;
-      }
-      sample_t sample {std::chrono::system_clock::now(), sessions, video::get_pipeline_metrics(), system};
+      const auto pipeline = sampling ? std::optional {video::get_pipeline_metrics()} : std::nullopt;
       std::lock_guard lock {mutex};
-      samples.push_back(std::move(sample));
-      if (samples.size() > max_samples) {
-        samples.pop_front();
+      latest_system = system;
+      latest_gpu_model = encode_model;
+      if (pipeline) {
+        samples.push_back({std::chrono::system_clock::now(), sessions, *pipeline, system});
+        if (samples.size() > max_samples) {
+          samples.pop_front();
+        }
       }
     }
 
@@ -2756,6 +2780,94 @@ namespace confighttp {
       return {samples.begin(), samples.end()};
     }
   }  // namespace report_timeline
+
+  const auto dashboard_started_at = std::chrono::steady_clock::now();
+
+  /// Publish cached telemetry without opening sensors or invoking GPU tools on an HTTP thread.
+  nlohmann::json dashboard_hardware() {
+    static const auto cpu_model = [] {
+      std::ifstream cpuinfo {"/proc/cpuinfo"};
+      for (std::string line; std::getline(cpuinfo, line);) {
+        const auto colon = line.find(':');
+        if (colon != std::string::npos && boost::algorithm::trim_copy(line.substr(0, colon)) == "model name") {
+          return boost::algorithm::trim_copy(line.substr(colon + 1));
+        }
+      }
+      return std::string {};
+    }();
+    const auto reading = [](double value) -> nlohmann::json {
+      return std::isfinite(value) && value >= 0 ? nlohmann::json(value) : nlohmann::json();
+    };
+    const auto [system, gpu_model] = [] {
+      std::lock_guard lock {report_timeline::mutex};
+      return std::pair {report_timeline::latest_system, report_timeline::latest_gpu_model};
+    }();
+    return {
+      {"cpu", {{"name", cpu_model}, {"usage", reading(system.cpu_percent)}, {"temperature_c", reading(system.cpu_celsius)}}},
+      {"gpu", {{"name", gpu_model}, {"usage", reading(system.gpu_percent)}, {"temperature_c", reading(system.gpu_celsius)}}},
+      {"ram", {
+        {"total_mib", reading(system.ram_total_mib)},
+        {"used_mib", system.ram_available_mib >= 0 ? reading(system.ram_total_mib - system.ram_available_mib) : nlohmann::json()},
+      }},
+    };
+  }
+
+  void getDashboard(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const auto active = rtsp_stream::session_video_traffic();
+    constexpr auto codec_label = [](int format) {
+      switch (format) {
+        case 0: return "H.264";
+        case 1: return "HEVC";
+        case 2: return "AV1";
+        case video::PYROWAVE_VIDEO_FORMAT: return "PyroWave";
+        default: return "";
+      }
+    };
+    auto clients = nlohmann::json::array();
+    for (const auto &paired : nvhttp::get_all_clients()) {
+      const auto id = paired.at("uuid").get<std::string>();
+      auto sessions = nlohmann::json::array();
+      for (const auto &video : active) {
+        if (video.client_id != id) {
+          continue;
+        }
+        // FEC reports are optional and describe transport loss. They say nothing
+        // about frames dropped after the client receives them.
+        nlohmann::json loss;
+        if (video.reported_blocks && video.frames_sent && video.reported_lost_frames <= video.frames_sent) {
+          loss = 100.0 * video.reported_lost_frames / video.frames_sent;
+        }
+        sessions.push_back({
+          {"id", video.id},
+          {"connected_at_ms", video.connected_at_ms},
+          {"codec", codec_label(video.format)},
+          {"width", video.width}, {"height", video.height}, {"fps", video.fps},
+          {"rtt_ms", video.rtt_ms >= 0 ? nlohmann::json(video.rtt_ms) : nlohmann::json()},
+          {"rtt_variation_ms", video.rtt_variation_ms >= 0 ? nlohmann::json(video.rtt_variation_ms) : nlohmann::json()},
+          {"reported_frame_loss_percent", std::move(loss)},
+          {"recent_loss", video.recent_loss},
+        });
+      }
+      const auto history = stream::session::video_history(id);
+      clients.push_back({
+        {"id", id},
+        {"name", paired.at("name")},
+        {"live", std::move(sessions)},
+        {"history", history ? nlohmann::json(*history) : nlohmann::json()},
+      });
+    }
+    send_response(response, {
+      {"status", true},
+      {"uptime_seconds", std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - dashboard_started_at).count()},
+      {"active_streams", active.size()},
+      {"hardware", dashboard_hardware()},
+      {"clients", std::move(clients)},
+    }, {{"Cache-Control", "no-store"}});
+  }
 
   namespace {
     std::string local_time(std::chrono::system_clock::time_point at, const char *format) {
@@ -3544,6 +3656,32 @@ printf "evdi\\n" > /etc/modules-load.d/evdi.conf')EVDI";
     send_response(response, output_tree);
   }
 
+  /// Sample cumulative send and reported-loss counters for the Web UI bandwidth graph.
+  void getSessionVideoTraffic(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const auto traffic = rtsp_stream::session_video_traffic();
+    const auto sampled_at = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    auto sessions = nlohmann::json::array();
+    for (const auto &session : traffic) {
+      sessions.push_back({
+        {"id", session.id},
+        {"client_name", session.client_name},
+        {"bytes_sent", std::to_string(session.bytes_sent)},
+        {"reported_lost_frames", std::to_string(session.reported_lost_frames)},
+      });
+    }
+    send_response(response, {
+      {"status", true},
+      {"sampled_at_ms", sampled_at},
+      {"sessions", std::move(sessions)},
+    }, {{"Cache-Control", "no-store"}});
+  }
+
   /**
    * @brief Everything the Game Mode console shows on one screen, in one call.
    * @param response The HTTP response object.
@@ -3577,7 +3715,9 @@ printf "evdi\\n" > /etc/modules-load.d/evdi.conf')EVDI";
 
     if (const auto pending = nvhttp::pending_pair_client(); pending) {
       output_tree["pending_pair"] = true;
-      output_tree["pending_pair_name"] = *pending;
+      output_tree["pending_pair_name"] = pending->name;
+      output_tree["pending_pair_id"] = pending->request_id;
+      output_tree["pending_pair_address"] = pending->address;
     } else {
       output_tree["pending_pair"] = false;
     }
@@ -3585,6 +3725,48 @@ printf "evdi\\n" > /etc/modules-load.d/evdi.conf')EVDI";
     output_tree["streaming_sessions"] = rtsp_stream::session_count();
     output_tree["isolated_sessions"] = proc::proc.list_isolated().size();
 
+    output_tree["status"] = true;
+    send_response(response, output_tree);
+  }
+
+  /**
+   * @brief What the system tray shows, for hermes-tray.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * hermes-tray draws the tray in a process without Hermes' capabilities and
+   * polls this. The query's `after` is the last notification it has shown;
+   * the answer carries the icon, the app the menu can force close, and every
+   * notification since, oldest first.
+   * @code{.json}
+   * {
+   *   "instance": "<changes when Hermes starts>",
+   *   "icon": "playing",
+   *   "app": "Desktop",
+   *   "next": 8,
+   *   "notifications": [{"seq": 7, "title": "App launched", "text": "Desktop launched.", "icon": "playing", "action": "", "path": ""}]
+   * }
+   * @endcode
+   *
+   * @api_examples{/api/tray/status?after=6| GET| null}
+   */
+  void getTrayStatus(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    std::uint64_t after = 0;
+    const auto query = request->parse_query_string();
+    if (const auto it = query.find("after"); it != query.end()) {
+      const auto &value = it->second;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), after);
+      if (error != std::errc {} || end != value.data() + value.size()) {
+        bad_request(response, request, "after must be a notification number");
+        return;
+      }
+    }
+
+    auto output_tree = system_tray::status(after);
     output_tree["status"] = true;
     send_response(response, output_tree);
   }
@@ -3906,11 +4088,12 @@ fi')CLIP";
    * @code{.json}
    * {
    *   "pin": "<pin>",
-   *   "name": "Friendly Client Name"
+   *   "name": "Friendly Client Name",
+   *   "request_id": "<id from /api/pin/pending>"
    * }
    * @endcode
    *
-   * @api_examples{/api/pin| POST| {"pin":"1234","name":"My PC"}}
+   * @api_examples{/api/pin| POST| {"pin":"1234","name":"My PC","request_id":"<id>"}}
    */
   void savePin(resp_https_t response, req_https_t request) {
     if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
@@ -3926,12 +4109,45 @@ fi')CLIP";
       nlohmann::json output_tree;
       std::string pin = input_tree.value("pin", "");
       std::string name = input_tree.value("name", "");
-      output_tree["status"] = nvhttp::pin(pin, name);
+      std::string request_id = input_tree.value("request_id", "");
+      output_tree["status"] = nvhttp::pin(pin, name, request_id);
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SavePin: "sv << e.what();
       bad_request(response, request, e.what());
     }
+  }
+
+  /**
+   * @brief List the pairing requests waiting for a PIN.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * The PIN is submitted for one of these by its `id`, so the user picks the
+   * device they are pairing rather than whichever request arrived first.
+   * @code{.json}
+   * {
+   *   "requests": [{"id": "<32 hex>", "name": "Pixel 9 Pro XL", "address": "192.168.1.117"}]
+   * }
+   * @endcode
+   *
+   * @api_examples{/api/pin/pending| GET| null}
+   */
+  void getPendingPairs(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    nlohmann::json requests = nlohmann::json::array();
+    for (const auto &pending : nvhttp::pending_pair_requests()) {
+      requests.push_back({{"id", pending.request_id}, {"name", pending.name}, {"address", pending.address}});
+    }
+
+    nlohmann::json output_tree;
+    output_tree["requests"] = std::move(requests);
+    send_response(response, output_tree);
   }
 
   /**
@@ -3989,17 +4205,42 @@ fi')CLIP";
    * @brief Quit Hermes.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   *
+   * The body is JSON, as for every state-changing call, and optional:
+   * `{"stop_service": true}`, which the tray's Quit sends, also stops the
+   * systemd user service Hermes runs in.
+   *
+   * @api_examples{/api/quit| POST| {"stop_service": true}}
    */
   void quit(resp_https_t response, req_https_t request) {
-    if (!authenticate(response, request)) {
+    // Like every other state-changing call: a form posted from another page
+    // on this host cannot send application/json without a CORS preflight,
+    // and the SameSite cookie does not stop a page on another port.
+    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
       return;
     }
 
     print_req(request);
 
+    // The tray's Quit also stops the user service ({"stop_service": true}):
+    // a deliberate stop keeps systemd from restarting a unit whose stop times out.
+    bool stop_service = false;
+    {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto input_tree = nlohmann::json::parse(ss.str(), nullptr, false);
+      if (input_tree.is_object()) {
+        const auto field = input_tree.find("stop_service");
+        stop_service = field != input_tree.end() && field->is_boolean() && field->get<bool>();
+      }
+    }
+
     BOOST_LOG(warning) << "Requested quit from config page!"sv;
 
     proc::proc.terminate();
+    if (stop_service) {
+      platf::request_user_service_stop();
+    }
 
     {
       lifetime::exit_sunshine(0, true);
@@ -4212,6 +4453,7 @@ fi')CLIP";
     server.resource["^/troubleshooting/?$"]["GET"] = getTroubleshootingPage;
     server.resource["^/api/login"]["POST"] = login;
     server.resource["^/api/pin$"]["POST"] = savePin;
+    server.resource["^/api/pin/pending$"]["GET"] = getPendingPairs;
     server.resource["^/api/otp$"]["POST"] = getOTP;
     server.resource["^/api/apps$"]["GET"] = getApps;
     server.resource["^/api/apps$"]["POST"] = saveApp;
@@ -4256,7 +4498,10 @@ fi')CLIP";
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/disconnect$"]["POST"] = disconnect;
     server.resource["^/api/gamemode/status$"]["GET"] = getGameModeStatus;
+    server.resource["^/api/tray/status$"]["GET"] = getTrayStatus;
     server.resource["^/api/sessions/list$"]["GET"] = getSessions;
+    server.resource["^/api/sessions/video-traffic$"]["GET"] = getSessionVideoTraffic;
+    server.resource["^/api/dashboard$"]["GET"] = getDashboard;
     server.resource["^/api/sessions/terminate$"]["POST"] = terminateSession;
     server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
     // Cached pages from earlier releases may still request these URLs.

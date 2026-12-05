@@ -272,18 +272,13 @@ image-based installs and the zero-copy validation tooling.
 
 #### HDR10
 
-HDR10 capture on a Hermes-KMS display landed in 0.6.0 and is still under
-validation. It needs the driver to advertise HDR, which is off by default and
-can only be set at load time:
-
-```bash
-printf '%s\n' 'options hermes_kms hdr_enable=1 color_depth=10' | sudo tee /etc/modprobe.d/hermes-kms-hdr.conf
-```
-
-Reboot, enable HDR for the virtual output in KDE, and enable HDR in the client.
+On a KDE Plasma Wayland host using a Hermes-KMS driver with HDR10 advertisement
+enabled by default, turn on HDR in Hestia RS to stream in HDR10. Hermes switches
+the virtual output to HDR for that session. The host needs a Main 10 encoder
+and the client needs an HDR10 display and decoder.
 On AMD the frame stays on the GPU through VAAPI; on NVIDIA the CPU-copy path
-converts it to P010 in CUDA for NVENC. A client that asks for HDR on an output
-that cannot provide it streams SDR with a warning instead of being refused.
+converts it to P010 in CUDA for NVENC. Hermes logs when the virtual output can
+only provide SDR.
 Details are in [docs/hermes_kms_hdr.md](docs/hermes_kms_hdr.md).
 
 #### Experimental: multi-output and independent sessions
@@ -386,16 +381,19 @@ curl -fsSL https://raw.githubusercontent.com/MrOz59/Hermes/main/scripts/install.
 ```
 
 It installs Hermes for Arch/CachyOS, Ubuntu 24.04/26.04 or Fedora 43/44/45
-(Fedora 45 packages are in the nightly builds; Hermes 0.7.0 has none), then
+(Fedora 45 packages start with Hermes 0.8.0), then
 offers the matching [Hermes-KMS](#installing-the-hermes-kms-driver)
 v0.4.1 driver from its published release assets, verified against SHA-256
 checksums. The Fedora driver packages are `noarch` DKMS packages with generic
 dependencies, so a Fedora release without its own build uses the checksummed
 package of another Fedora release; elsewhere, where no native driver package
-is available, it offers a **separate, opt-in** source build from the pinned
-release tag. Kernel headers must match the running kernel. Immutable ostree
-systems (such as Bazzite) require the documented image-based driver setup
-instead.
+is available, it offers a source build from the pinned release tag. The
+installer also offers an **experimental, opt-in build from Hermes-KMS `main`**
+even when a release package is available. It prints the exact commit used.
+Switching an existing package-managed driver to this source build requires
+removing its core and optional broker packages through the package manager
+first. Kernel headers must match the running kernel. Immutable ostree systems
+(such as Bazzite) require the documented image-based driver setup instead.
 
 The installer explains the **two isolation methods** for independent
 sessions, both experimental:
@@ -449,8 +447,8 @@ an hour per address; export `GITHUB_TOKEN` (or `GH_TOKEN`) to use your own
 quota instead.
 
 Run as your normal user, not root. Use `--nightly`
-for a rolling Hermes build (the driver stays pinned to 0.4.1), `--dry-run`
-to preview actions, or `--help` to review options. To install manually:
+for a rolling Hermes build (the default driver is still the pinned release),
+`--dry-run` to preview actions, or `--help` to review options. To install manually:
 
 Every push to `main` refreshes the rolling **nightly** prerelease, and a tagged
 version publishes a normal release, both at
@@ -511,8 +509,10 @@ Only components that were already installed are considered: the Hermes host,
 Hermes-KMS (pinned to its compatible v0.4.1 release), the patched Gamescope,
 and optionally EVDI. If Hermes-KMS is present but DKMS is missing for the
 current kernel, the updater offers an **opt-in repair** using the registered
-driver source. It never enables new independent-session modes, modifies the
-chosen virtual-display backend or configures pre-login streaming.
+driver source. For a driver installed from `main` by the installer, rerun the
+interactive installer and select that source option to update it. The updater
+never enables new independent-session modes, modifies the chosen virtual-display
+backend or configures pre-login streaming.
 
 Builds after 0.7.0 choose how isolated sessions run with `isolation_method`,
 which defaults to `gamescope`. If isolated sessions are enabled but Hermes'

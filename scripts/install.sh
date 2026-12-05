@@ -16,7 +16,8 @@ set -euo pipefail
 
 HERMES_REPO="MrOz59/Hermes"
 KMS_REPO="MrOz59/Hermes-KMS"
-KMS_RELEASE="v0.4.1"  # Stable release matching Hermes 0.7.0 and current nightlies / UAPI 14
+KMS_RELEASE="v0.4.1"  # Stable release matching Hermes 0.8.0 and current nightlies / UAPI 14
+KMS_DEVELOPMENT_BRANCH="main"
 GAMESCOPE_REPO="MrOz59/gamescope"
 GAMESCOPE_BRANCH="hermes"
 GAMESCOPE_RELEASE="hermes-nightly"
@@ -50,6 +51,8 @@ updated_kms=0
 updated_gamescope=0
 updated_evdi=0
 kms_source_dir=""
+kms_fedora_broker_rpm=""
+kms_expected_version="${KMS_RELEASE#v}"
 notes=()
 
 # ---------------------------------------------------------------------------
@@ -126,8 +129,11 @@ Installs or updates Hermes and its existing ecosystem components.
 
 Options:
   --update    update installed Hermes and existing components only
+  --prelogin-access
+              grant this account read access to the existing Hermes-KMS host
+              render node for pre-login streaming
   --nightly   install the rolling nightly build of main instead of the
-              latest release (Hermes-KMS remains pinned to ${KMS_RELEASE})
+              latest release (the default Hermes-KMS release is ${KMS_RELEASE})
   --yes       take the default answer to every question (optional pieces
               that default to no stay off)
   --dry-run   show what would run without changing anything
@@ -402,13 +408,14 @@ has_kms_installed() {
   [ "$DRY_RUN" = 0 ] || return 1
   command -v dkms >/dev/null 2>&1 || return 1
   dkms status -m hermes-kms 2>/dev/null | awk -F '[/,:]' \
-    -v expected_version="${KMS_RELEASE#v}" -v expected_kernel="$(uname -r)" -v family="$distro" '
+    -v expected_version="$kms_expected_version" -v expected_kernel="$(uname -r)" \
+    -v family="$distro" -v source="$broker_from_source" '
     $1 == "hermes-kms" {
       # Arch -git packages use 0.4.1.rN.gSHA; other packages use 0.4.1.
       expected_prefix = expected_version
       gsub(/[.]/, "[.]", expected_prefix)
       version_ok = $2 == expected_version ||
-                   (family == "arch" && $2 ~ ("^" expected_prefix "[.]r[0-9]+[.]g[0-9a-fA-F]+$"))
+                   (source == 0 && family == "arch" && $2 ~ ("^" expected_prefix "[.]r[0-9]+[.]g[0-9a-fA-F]+$"))
       kernel = $3
       state = $NF
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", kernel)
@@ -421,11 +428,44 @@ has_kms_installed() {
 verify_kms_installed() {
   [ "$DRY_RUN" = 1 ] && return 0
   if ! has_kms_installed; then
-    warn "DKMS does not report hermes-kms ${KMS_RELEASE#v} installed for $(uname -r)."
+    warn "DKMS does not report hermes-kms $kms_expected_version installed for $(uname -r)."
     warn "Inspect: dkms status -m hermes-kms"
     return 1
   fi
-  ok "Hermes-KMS DKMS ${KMS_RELEASE#v} installed for $(uname -r)."
+  ok "Hermes-KMS DKMS $kms_expected_version installed for $(uname -r)."
+}
+
+# Report a known blocker without asking the kernel to load a graphics driver.
+# DKMS may use a non-default certificate. Only report an unenrolled default
+# MOK when its serial matches the key ID embedded in this module's signature.
+kms_secure_boot_problem() {
+  [ "$DRY_RUN" = 0 ] || return 1
+  command -v mokutil >/dev/null 2>&1 && command -v modinfo >/dev/null 2>&1 || return 1
+  LC_ALL=C mokutil --sb-state 2>/dev/null | grep -qi '^SecureBoot enabled' || return 1
+  local module_file signer key_id cert serial status
+  module_file=$(modinfo -F filename hermes_kms 2>/dev/null) || return 1
+  signer=$(modinfo -F signer "$module_file" 2>/dev/null) || return 1
+  if [ -z "$signer" ]; then
+    printf '%s\n' "Secure Boot is enabled and the installed Hermes-KMS module is unsigned. Sign it with a trusted key and rebuild before testing."
+    return 0
+  fi
+  command -v openssl >/dev/null 2>&1 || return 1
+  key_id=$(modinfo -F sig_key "$module_file" 2>/dev/null) || return 1
+  key_id=${key_id//:/}
+  [ -n "$key_id" ] || return 1
+  for cert in /var/lib/dkms/mok.pub /var/lib/shim-signed/mok/MOK.der; do
+    [ -r "$cert" ] || continue
+    serial=$(openssl x509 -inform DER -in "$cert" -noout -serial 2>/dev/null) || continue
+    serial=${serial#serial=}
+    [ "${serial^^}" = "${key_id^^}" ] || continue
+    # mokutil releases do not all use the same exit status for --test-key.
+    status=$(LC_ALL=C mokutil --test-key "$cert" 2>&1 || true)
+    if grep -Fxq "$cert is not enrolled" <<<"$status"; then
+      printf '%s\n' "Secure Boot is enabled and the Hermes-KMS signing certificate is not enrolled ($cert). Enroll it through your distribution's MOK workflow or rebuild with an enrolled key before testing."
+      return 0
+    fi
+  done
+  return 1
 }
 
 kms_runtime_diagnostics() {
@@ -440,15 +480,21 @@ kms_runtime_diagnostics() {
   if command -v modinfo >/dev/null 2>&1; then
     local mod_version
     mod_version=$(modinfo -F version hermes_kms 2>/dev/null || true)
-    if [ -n "$mod_version" ] && [ "$mod_version" != "${KMS_RELEASE#v}" ]; then
-      warn "Module on disk reports $mod_version (expected ${KMS_RELEASE#v})."
+    if [ -n "$mod_version" ] && [ "$mod_version" != "$kms_expected_version" ]; then
+      warn "Module on disk reports $mod_version (expected $kms_expected_version)."
     fi
   fi
-  if command -v mokutil >/dev/null 2>&1 &&
-     mokutil --sb-state 2>/dev/null | grep -qi 'secureboot enabled' &&
-     [ ! -d /sys/module/hermes_kms ]; then
+  local signing_problem
+  if signing_problem=$(kms_secure_boot_problem); then
+    warn "$signing_problem"
+  elif command -v mokutil >/dev/null 2>&1 &&
+       LC_ALL=C mokutil --sb-state 2>/dev/null | grep -qi '^SecureBoot enabled' &&
+       [ ! -d /sys/module/hermes_kms ]; then
     warn "Secure Boot is enabled. DKMS may require signing and MOK enrollment."
-    notes+=("Check distribution MOK enrollment; this installer will not disable Secure Boot.")
+  fi
+  if [ "$distro" = fedora ] && [ "$(config_value virtual_display_backend)" = hermes_kms ] &&
+     [ -f /usr/lib/modules-load.d/61-hermes-evdi.conf ] && ! has_evdi_installed; then
+    info "Fedora may log a module-load failure for missing EVDI. Hermes-KMS is selected, so check Hermes-KMS separately; EVDI is optional."
   fi
 }
 
@@ -604,6 +650,251 @@ kms_base_version() {
   fi
 }
 
+# The upstream source Makefile copies kernel/ into the registered DKMS source
+# tree. Keep provenance there so a same-version package update cannot replace
+# a development build just because the release and main use the same version.
+kms_main_provenance() {
+  local source_root=${1:-/usr/src} marker source version commit
+  for marker in "$source_root"/hermes-kms-*/kernel/.hermes-installer-main; do
+    [ -f "$marker" ] || continue
+    source=${marker%/kernel/.hermes-installer-main}
+    version=${source##*/hermes-kms-}
+    if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+      read -r commit <"$marker" && [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+      printf '%s %s\n' "$version" "$commit"
+      return 0
+    fi
+  done
+  return 1
+}
+
+kms_source_version() {
+  awk '$1 == "#define" {
+    if ($2 == "HERMES_KMS_DRIVER_MAJOR" && $3 ~ /^[0-9]+$/) major = $3
+    if ($2 == "HERMES_KMS_DRIVER_MINOR" && $3 ~ /^[0-9]+$/) minor = $3
+    if ($2 == "HERMES_KMS_DRIVER_PATCH" && $3 ~ /^[0-9]+$/) patch = $3
+  }
+  END {
+    if (major == "" || minor == "" || patch == "") exit 1
+    printf "%s.%s.%s\n", major, minor, patch
+  }' "$1/kernel/hermes-kms/hermes_kms.c"
+}
+
+keep_installed_kms_main() {
+  local provenance commit
+  provenance=$(kms_main_provenance) || return 1
+  read -r kms_expected_version commit <<<"$provenance"
+  broker_from_source=1
+  info "Keeping Hermes-KMS $kms_expected_version from $KMS_DEVELOPMENT_BRANCH commit $commit. Choose the development source build again to refresh it."
+  if has_kms_installed; then
+    kms_ready=1
+  else
+    notes+=("The development Hermes-KMS build is not installed for $(uname -r); rebuild the selected source before testing.")
+  fi
+}
+
+kms_has_native_packages() {
+  [ -n "$(installed_package_version "$(kms_core_package_name)" || true)" ] ||
+    [ -n "$(installed_package_version "$(kms_broker_package_name)" || true)" ]
+}
+
+can_install_kms_from_source() {
+  local ref=$1
+  kms_has_native_packages || return 0
+  if [ "$distro" = fedora ] && [ "$ref" = "$KMS_DEVELOPMENT_BRANCH" ]; then
+    return 0
+  fi
+  warn "Hermes-KMS is package-managed. This source route cannot replace its native core and broker packages; the existing installation was left in place."
+  return 1
+}
+
+# The tracked upstream spec owns the normal Fedora files and scriptlets. A
+# same-base source checkout needs a unique package release and a forced DKMS
+# build, since DKMS would otherwise reuse the release's cached compilation.
+prepare_kms_source_spec() {
+  local input=$1 destination=$2 release=$3 commit=$4 signature_guard
+  signature_guard=$(cat <<'EOF'
+# Keep the old on-disk module if this rebuild would change its signing key.
+hermes_kms_replacement_key_matches() {
+    [ -d /sys/firmware/efi ] || return 0
+    if ! secure_boot_state=$(LC_ALL=C mokutil --sb-state 2>/dev/null); then
+        echo 'Cannot verify Secure Boot state; keeping the previous Hermes-KMS module.' >&2
+        return 1
+    fi
+    if printf '%s\n' "$secure_boot_state" | grep -qi '^SecureBoot disabled'; then
+        return 0
+    fi
+    old_key=$(modinfo -F sig_key hermes_kms 2>/dev/null)
+    for built in /var/lib/dkms/hermes-kms/%{version}/$(uname -r)/$(uname -m)/module/hermes_kms.ko*; do
+        [ -f "$built" ] || continue
+        new_key=$(modinfo -F sig_key "$built" 2>/dev/null)
+        if [ -n "$old_key" ] && [ "$old_key" = "$new_key" ]; then
+            return 0
+        fi
+    done
+    echo 'Hermes-KMS signing key changed or is unavailable under Secure Boot; keeping the previous on-disk module.' >&2
+    return 1
+}
+EOF
+) || return 1
+  awk -v release="$release" -v commit="$commit" -v signature_guard="$signature_guard" '
+    $1 == "Release:" {
+      print "Release:        " release "%{?dist}"
+      releases++
+      next
+    }
+    /^%install$/ { installing = 1 }
+    installing && /^%posttrans$/ {
+      print "echo " commit " > %{buildroot}/usr/src/hermes-kms-%{version}/kernel/.hermes-installer-main"
+      print ""
+      print
+      print signature_guard
+      installing = 0
+      markers++
+      next
+    }
+    building {
+      if ($0 !~ /-k .*\|\|[[:space:]]*$/) exit 1
+      print
+      print "           ! hermes_kms_replacement_key_matches ||"
+      building = 0
+      guarded++
+      next
+    }
+    /^[[:space:]]*if ! dkms build -m hermes-kms -v %\{version\}[[:space:]]*\\$/ {
+      sub(/dkms build -m/, "dkms build --force -m")
+      building = 1
+    }
+    { print }
+    END { if (releases != 1 || markers != 1 || guarded != 1) exit 1 }
+  ' "$input" > "$destination"
+}
+
+install_fedora_kms_source_packages() {
+  local src=$1 commit=$2 core broker stamp release topdir payload spec
+  local core_rpm broker_rpm candidate relation epoch kernel module_file dkms_file
+  local -a packages
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Dry-run: would prebuild Hermes-KMS, build matching Fedora RPMs from the checkout and upgrade the installed core and any installed broker together."
+    return 0
+  fi
+
+  core=$(installed_package_version "$(kms_core_package_name)" || true)
+  broker=$(installed_package_version "$(kms_broker_package_name)" || true)
+  if [ -z "$core" ] || [ "$(kms_base_version "$core")" != "$kms_expected_version" ] ||
+     { [ -n "$broker" ] && [ "$broker" != "$core" ]; }; then
+    warn "This Fedora source replacement requires a matching core and broker package (if installed) and the same driver base version. Existing packages were left in place."
+    return 1
+  fi
+
+  epoch=$(rpm -q --qf '%{EPOCHNUM}' "$(kms_core_package_name)") || return 1
+  if [ -n "$broker" ]; then
+    epoch+="$(rpm -q --qf '%{EPOCHNUM}' "$(kms_broker_package_name)")" || return 1
+  fi
+  if [ "$epoch" != 0 ] && [ "$epoch" != 00 ]; then
+    warn "The installed Fedora Hermes-KMS packages have a custom RPM epoch. Existing packages were left in place."
+    return 1
+  fi
+
+  # Build as the caller before letting the package manager replace anything.
+  if ! run make -C "$src" modules; then
+    warn "Hermes-KMS failed to compile. The installed Fedora packages were left in place."
+    return 1
+  fi
+  if ! command -v rpmbuild >/dev/null 2>&1; then
+    pkg_install rpm-build || return 1
+  fi
+  stamp=$(git -C "$src" show -s --format=%ct "$commit") || return 1
+  [[ "$stamp" =~ ^[0-9]+$ ]] || return 1
+  release="90.git.${stamp}.${commit:0:12}"
+  topdir="${workdir}/hermes-kms-rpm"
+  mkdir -p "$topdir"/{BUILD,RPMS,SOURCES,SPECS,tmp} || return 1
+  payload="$topdir/SOURCES/Hermes-KMS-${kms_expected_version}.tar.gz"
+  spec="$topdir/SPECS/hermes-kms.spec"
+  # Archive tracked files, so the preflight module binaries never enter DKMS sources.
+  git -C "$src" archive --format=tar.gz --prefix=Hermes-KMS/ -o "$payload" "$commit" || return 1
+  if ! prepare_kms_source_spec "$src/packaging/rpm/hermes-kms.spec" "$spec" "$release" "$commit"; then
+    warn "The upstream RPM spec changed; cannot safely prepare a source replacement."
+    return 1
+  fi
+  run rpmbuild -bb --define "_topdir $topdir" --define "_tmppath $topdir/tmp" "$spec" || return 1
+  core_rpm=$(find "$topdir/RPMS" -type f -name "hermes-kms-dkms-${kms_expected_version}-${release}*.rpm" -print) || return 1
+  broker_rpm=$(find "$topdir/RPMS" -type f -name "hermes-kms-seatd-${kms_expected_version}-${release}*.rpm" -print) || return 1
+  [ -f "$core_rpm" ] && [ -f "$broker_rpm" ] || return 1
+  run rpm --checksig --nosignature "$core_rpm" "$broker_rpm" || return 1
+  candidate=$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$core_rpm") || return 1
+  # rpm's comparator understands RPM version rules. Keep package strings out
+  # of the Lua expression unless they contain only valid version characters.
+  [[ "$core" =~ ^[[:alnum:].+~_^:-]+$ && "$candidate" =~ ^[[:alnum:].+~_^:-]+$ ]] || return 1
+  relation=$(rpm --eval "%{lua:print(rpm.vercmp(\"$candidate\", \"$core\"))}") || return 1
+  if [ "$relation" = -1 ]; then
+    warn "The locally built RPM would downgrade Hermes-KMS $core to $candidate. Existing packages were left in place."
+    return 1
+  fi
+  packages=("$core_rpm")
+  if [ -n "$broker" ]; then
+    packages+=("$broker_rpm")
+  fi
+  if [ "$relation" = 0 ]; then
+    if ! install_local_update_package "${packages[@]}"; then
+      warn "Fedora could not reinstall the local development RPMs. Check DNF's output and local package-signing policy."
+      return 1
+    fi
+  elif [ "$relation" = 1 ]; then
+    if ! install_local_package "${packages[@]}"; then
+      warn "Fedora could not install the local development RPMs. Check DNF's output and local package-signing policy."
+      return 1
+    fi
+  else
+    return 1
+  fi
+  if [ "$(installed_package_version "$(kms_core_package_name)" || true)" != "$candidate" ] ||
+     { [ -n "$broker" ] && [ "$(installed_package_version "$(kms_broker_package_name)" || true)" != "$candidate" ]; }; then
+    warn "The Fedora transaction did not install the matching development RPMs. Inspect the package-manager output."
+    return 1
+  fi
+  # DKMS may label a same-version build installed even when its on-disk
+  # copy was left intact. Check the copied module rather than the label alone.
+  kernel=$(uname -r)
+  module_file=$(modinfo -F filename hermes_kms 2>/dev/null) || return 1
+  dkms_file="/var/lib/dkms/hermes-kms/$kms_expected_version/$kernel/$(uname -m)/module/${module_file##*/}"
+  if ! cmp -s -- "$dkms_file" "$module_file"; then
+    warn "The Fedora RPMs were installed, but the boot module does not match the new DKMS build. Inspect the DKMS and signing diagnostics before rebooting."
+    return 1
+  fi
+  kms_fedora_broker_rpm="$broker_rpm"
+  info "The development driver was rebuilt for $kernel. Other installed kernels keep their existing module builds."
+}
+
+install_kms_from_source() {
+  local ref=$1 src="${workdir}/Hermes-KMS" commit=""
+  can_install_kms_from_source "$ref" || return 1
+  pkg_install git || return 1
+  run git clone --depth 1 --single-branch --branch "$ref" "https://github.com/${KMS_REPO}.git" "$src" || return 1
+  if [ "$ref" = "$KMS_DEVELOPMENT_BRANCH" ] && [ "$DRY_RUN" = 0 ]; then
+    commit=$(git -C "$src" rev-parse --verify HEAD) || die "Cannot identify the cloned Hermes-KMS commit."
+    [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "Invalid Hermes-KMS commit ID."
+    kms_expected_version=$(kms_source_version "$src") || die "Cannot determine the Hermes-KMS source version."
+    info "Building Hermes-KMS $kms_expected_version from $ref commit $commit."
+    printf '%s\n' "$commit" >"$src/kernel/.hermes-installer-main" || return 1
+  fi
+
+  # The broker, when requested, is installed from this same checkout.
+  kms_source_dir="$src"
+  broker_from_source=1
+  if [ "$distro" = fedora ] && [ "$ref" = "$KMS_DEVELOPMENT_BRANCH" ] && kms_has_native_packages; then
+    install_fedora_kms_source_packages "$src" "$commit"
+    return
+  fi
+  if ! as_root make -C "$src" dkms-install; then
+    if has_kms_installed; then
+      warn "DKMS reports the driver installed, but the source install did not finish."
+      kms_runtime_diagnostics
+    fi
+    return 1
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Steps
 
@@ -665,14 +956,15 @@ install_hermes() {
 
 install_kms() {
   step "Hermes-KMS virtual display driver"
-  explain <<'EOF'
+  explain <<EOF
 Hermes-KMS provides virtual displays with zero-copy capture. It is needed for
 independent sessions and streaming the login screen; EVDI is an alternative for
-basic streaming. We use the published Hermes-KMS 0.4.1 release, which Hermes
-0.7.0 and the current nightlies both support, rather than cloning a changing
-main branch. This kernel module uses DKMS.
+basic streaming. The published Hermes-KMS ${KMS_RELEASE} release is the default.
+You can instead build the current ${KMS_DEVELOPMENT_BRANCH} branch with DKMS.
+Development changes may require a newer Hermes and can break compatibility.
 EOF
   if ! ask "Install Hermes-KMS?" y; then
+    keep_installed_kms_main && return 0
     if has_kms_installed; then
       kms_ready=1
       info "Using the installed Hermes-KMS module."
@@ -680,7 +972,18 @@ EOF
     return 0
   fi
 
-  local headers assets url file src
+  local headers assets url file from_main=0
+  if ask "Build Hermes-KMS from upstream ${KMS_DEVELOPMENT_BRANCH} (experimental)?" n; then
+    if ! can_install_kms_from_source "$KMS_DEVELOPMENT_BRANCH"; then
+      if has_kms_installed; then kms_ready=1; fi
+      notes+=("Kept the installed Hermes-KMS packages; the requested development build was skipped.")
+      return 0
+    fi
+    from_main=1
+  elif keep_installed_kms_main; then
+    return 0
+  fi
+
   headers=$(kernel_headers_package)
   case "$distro" in
     arch) pkg_install base-devel dkms "$headers" ;;
@@ -692,30 +995,34 @@ EOF
     return 0
   fi
 
-  assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") ||
-    die "Cannot read Hermes-KMS ${KMS_RELEASE} release metadata."
-  url=$(kms_package_url "$assets" core)
-  if [ -n "$url" ]; then
-    file="${workdir}/$(url_basename "$url")"
-    download_checked_kms "$assets" "$url" "$file"
-    install_local_package "$file"
+  if [ "$from_main" = 1 ]; then
+    if ! install_kms_from_source "$KMS_DEVELOPMENT_BRANCH"; then
+      notes+=("The requested Hermes-KMS development build was not installed successfully.")
+      return 0
+    fi
   else
-    warn "No matching ${KMS_RELEASE} driver package for ${distro} ${distro_version}."
-    explain <<'EOF'
+    assets=$(release_assets "$KMS_REPO" "$KMS_RELEASE") ||
+      die "Cannot read Hermes-KMS ${KMS_RELEASE} release metadata."
+    url=$(kms_package_url "$assets" core)
+    if [ -n "$url" ]; then
+      file="${workdir}/$(url_basename "$url")"
+      download_checked_kms "$assets" "$url" "$file"
+      install_local_package "$file"
+    else
+      warn "No matching ${KMS_RELEASE} driver package for ${distro} ${distro_version}."
+      explain <<'EOF'
 You can build this exact stable release tag via DKMS instead. This avoids
 fetching unreviewed changes from the moving development branch.
 EOF
-    if ! ask "Build Hermes-KMS from its stable release tag?" n; then
-      notes+=("Hermes-KMS was not installed; check the driver's release packages for your distribution.")
-      return 0
+      if ! ask "Build Hermes-KMS from its stable release tag?" n; then
+        notes+=("Hermes-KMS was not installed; check the driver's release packages for your distribution.")
+        return 0
+      fi
+      if ! install_kms_from_source "$KMS_RELEASE"; then
+        notes+=("The requested Hermes-KMS release source build was not installed successfully.")
+        return 0
+      fi
     fi
-    pkg_install git
-    src="${workdir}/Hermes-KMS"
-    run git clone --depth 1 --branch "$KMS_RELEASE" "https://github.com/${KMS_REPO}.git" "$src"
-    # Install only core module/udev files; brokers stay explicitly optional.
-    as_root make -C "$src" dkms-install
-    kms_source_dir="$src"
-    broker_from_source=1
   fi
 
   if ! verify_kms_installed; then
@@ -741,9 +1048,20 @@ EOF
 # The KWin virtual desktop does not need this private-seat helper; Gamescope does.
 install_kms_broker() {
   step "Private DRM card/seat broker for Gamescope sessions"
-  local assets url file rc
+  local assets url file rc core broker
   pkg_install acl seatd
-  if [ "$broker_from_source" = 1 ]; then
+  if [ "$distro" = fedora ] && [ "$broker_from_source" = 1 ] &&
+     core=$(installed_package_version "$(kms_core_package_name)") && [ -n "$core" ]; then
+    broker=$(installed_package_version "$(kms_broker_package_name)" || true)
+    if [ "$broker" = "$core" ]; then
+      info "Using the installed matching Hermes-KMS broker RPM."
+    elif [ -n "$kms_fedora_broker_rpm" ]; then
+      install_local_package "$kms_fedora_broker_rpm" || return 1
+    else
+      warn "A matching development broker RPM is needed. Repeat the Fedora Hermes-KMS source build to build it."
+      return 1
+    fi
+  elif [ "$broker_from_source" = 1 ]; then
     [ -n "$kms_source_dir" ] || { warn "Missing pinned Hermes-KMS source for broker setup."; return 1; }
     as_root make -C "$kms_source_dir" install-broker-configs
     as_root systemctl daemon-reload
@@ -774,6 +1092,10 @@ install_kms_broker() {
   if [ "$rc" -eq 10 ]; then
     warn "The updated seat/card topology will be active after a reboot."
     need_reboot=1
+  fi
+  if ! refresh_kms_boot_image; then
+    notes+=("The private device configuration is saved; refresh this kernel's boot image before rebooting.")
+    return 1
   fi
   did_broker=1
   ok "Private-seat broker is configured."
@@ -980,8 +1302,9 @@ hermes_supports_isolation_method() {
   if [ -n "$binary" ] && [ -r "$binary" ] && grep -aqF 'isolation_method' "$binary"; then
     return 0
   fi
-  # A dry run has installed nothing yet: go by the channel it would install.
-  [ "$DRY_RUN" = 1 ] && [ "$CHANNEL" = nightly ]
+  # A dry run has installed nothing yet: every channel installs a Hermes that
+  # has it (0.8.0 and later, or a nightly).
+  [ "$DRY_RUN" = 1 ]
 }
 
 kwin_virtual_entries() {
@@ -1226,6 +1549,130 @@ EOF
   configure_isolation_method
 }
 
+# The login greeter uses the seat0 host card. The broker's private cards and
+# their ACLs do not give Hermes access to that host before login.
+configure_prelogin_render_access() {
+  local account group=hermes-kms-prelogin entry group_name password gid members rule staged verification
+  local node device role access_uid
+  local -a host_nodes=()
+  account=$(id -un) || return 1
+  rule=/etc/udev/rules.d/99-hermes-kms-prelogin-access.rules
+  staged="${workdir}/${rule##*/}"
+  cat >"$staged" <<'EOF' || return 1
+# Managed by the Hermes installer for read-only pre-login capture.
+ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DEVPATH=="*/platform/hermes-kms*/drm/renderD*", ATTRS{hermes_kms_role}=="host", ATTRS{hermes_kms_access_uid}=="", GROUP:="hermes-kms-prelogin", MODE:="0640"
+ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DEVPATH=="*/platform/hermes-kms/drm/renderD*", ATTRS{hermes_kms_role}=="general", ATTRS{hermes_kms_access_uid}=="", GROUP:="hermes-kms-prelogin", MODE:="0640"
+EOF
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Dry-run: would grant read-only access to the Hermes-KMS host render node through the ${group} system group."
+    return 0
+  fi
+  for node in /sys/class/drm/renderD*; do
+    [ -e "$node" ] || continue
+    device=$(readlink -f "$node/device") || continue
+    case "$device" in /sys/devices/platform/hermes-kms*) ;; *) continue ;; esac
+    role=$(cat "$device/hermes_kms_role" 2>/dev/null) || continue
+    access_uid=$(cat "$device/hermes_kms_access_uid" 2>/dev/null) || continue
+    [ -z "$access_uid" ] || continue
+    if [ "$role" = host ] || { [ "$role" = general ] && [ "${device##*/}" = hermes-kms ]; }; then
+      host_nodes+=("$node")
+    fi
+  done
+  if [ "$MODE" = prelogin-access ] && [ "${#host_nodes[@]}" -eq 0 ]; then
+    warn "No Hermes-KMS host render node was found. Load Hermes-KMS with a host card on seat0."
+    return 1
+  fi
+  if [ -L "$rule" ] || { [ -e "$rule" ] && ! cmp -s -- "$staged" "$rule"; }; then
+    warn "Keeping your existing $rule. Review it for read-only pre-login access."
+    return 1
+  fi
+  if ! entry=$(getent group "$group"); then
+    as_root groupadd --system "$group" || return 1
+    entry=$(getent group "$group") || return 1
+  fi
+  IFS=: read -r group_name password gid members <<<"$entry"
+  if [ "$group_name" != "$group" ] || ! [[ "$gid" =~ ^[1-9][0-9]*$ ]] ||
+     { [ -n "$members" ] && [ "$members" != "$account" ]; } ||
+     ! getent passwd | awk -F: -v gid="$gid" '$4 == gid {found=1} END {exit found}'; then
+    warn "Existing group ${group} is not dedicated to ${account}; no device access was granted."
+    return 1
+  fi
+  if udevadm --help 2>/dev/null | grep -q 'verify'; then
+    if ! verification=$(udevadm verify "$staged" 2>&1) ||
+       grep -Eqi 'not a system group|deprecated' <<<"$verification"; then
+      warn "Could not validate the Hermes-KMS host access rule: $verification"
+      return 1
+    fi
+  fi
+  if [ -z "$members" ]; then
+    as_root usermod -aG "$group" "$account" || return 1
+  fi
+  if [ ! -e "$rule" ]; then
+    as_root install -Dm644 "$staged" "$rule" || return 1
+  fi
+  as_root udevadm control --reload-rules || return 1
+  for node in "${host_nodes[@]}"; do
+    as_root udevadm trigger --action=change --settle "$node" || return 1
+  done
+  info "Hermes-KMS pre-login access is limited to the host render node. Reboot for the user manager to inherit the new group."
+}
+
+# Fedora can load Hermes-KMS from the initramfs before it sees new modprobe
+# settings on disk. Refresh only the running kernel's affected image.
+refresh_kms_boot_image() {
+  [ "$distro" = fedora ] || return 0
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Dry-run: would refresh this Fedora kernel's initramfs if it contains Hermes-KMS with stale options."
+    return 0
+  fi
+  local kernel
+  kernel=$(uname -r)
+  refresh_fedora_kms_image "$kernel" "/boot/initramfs-${kernel}.img" /etc/modprobe.d/hermes-kms.conf
+}
+
+refresh_fedora_kms_image() {
+  local kernel=$1 image=$2 options=$3 inventory image_options disk_options
+  local staging replacement result=1
+  [ -f "$options" ] && [ -f "$image" ] || return 0
+  disk_options=$(cat "$options") || return 1
+  if ! inventory=$(sudo lsinitrd "$image"); then
+    warn "Could not inspect $image for stale Hermes-KMS options."
+    return 1
+  fi
+  grep -Eq '/hermes_kms[.]ko([.][[:alnum:]]+)?$' <<<"$inventory" || return 0
+  image_options=$(sudo lsinitrd -f "$options" "$image" 2>/dev/null || true)
+  [ "$image_options" != "$disk_options" ] || return 0
+  if ! staging=$(sudo mktemp -d -- "${image%/*}/.hermes-kms-initramfs.XXXXXXXX"); then
+    warn "Could not stage a replacement for $image."
+    return 1
+  fi
+  replacement="$staging/${image##*/}"
+  if as_root dracut --force "$replacement" "$kernel" &&
+     image_options=$(sudo lsinitrd -f "$options" "$replacement") &&
+     [ "$image_options" = "$disk_options" ] &&
+     inventory=$(sudo lsinitrd "$replacement") &&
+     grep -Eq '/hermes_kms[.]ko([.][[:alnum:]]+)?$' <<<"$inventory" &&
+     as_root chmod --reference="$image" "$replacement" &&
+     as_root chown --reference="$image" "$replacement" &&
+     { ! command -v selinuxenabled >/dev/null 2>&1 || ! selinuxenabled || as_root chcon --reference="$image" "$replacement"; } &&
+     as_root mv -fT -- "$replacement" "$image"; then
+    result=0
+  fi
+  as_root rm -rf -- "$staging" || warn "Could not remove the temporary boot-image directory $staging."
+  if [ "$result" != 0 ]; then
+    warn "Could not verify and install the refreshed Hermes-KMS boot image. Keeping $image."
+    return 1
+  fi
+  ok "Updated the Hermes-KMS options in $image."
+  need_reboot=1
+}
+
+prelogin_unit_enabled() {
+  systemctl --user is-enabled --quiet hermes.service 2>/dev/null &&
+    systemctl --user cat hermes.service 2>/dev/null | grep -Fxq 'WantedBy=default.target' &&
+    [ "$(loginctl show-user "$(id -u)" -p Linger --value 2>/dev/null)" = yes ]
+}
+
 setup_prelogin() {
   step "Streaming the login screen (experimental)"
   explain <<'EOF'
@@ -1242,13 +1689,28 @@ EOF
   fi
   ask "Set up streaming the login screen?" n || return 0
 
-  if [ "$DRY_RUN" = 0 ] && ! hermes --help 2>&1 | grep -q -- '--prelogin'; then
+  if [ "$DRY_RUN" = 0 ] && ! hermes --help 2>&1 | grep -- '--prelogin' >/dev/null; then
     warn "This Hermes build has no --prelogin command; install a newer one first."
     return 0
   fi
-  run hermes --prelogin enable
-  as_root usermod -aG input "$USER"
-  need_reboot=1
+  local signing_problem account
+  if signing_problem=$(kms_secure_boot_problem); then
+    warn "$signing_problem"
+    notes+=("Pre-login startup was not enabled. Resolve module signing, then rerun pre-login setup.")
+    return 0
+  fi
+  if ! configure_prelogin_render_access || ! refresh_kms_boot_image; then
+    notes+=("Pre-login startup was not enabled. Finish the Hermes-KMS setup shown above and retry.")
+    return 0
+  fi
+  if [ "$(config_value virtual_display_backend)" != hermes_kms ]; then
+    info "Selecting Hermes-KMS for the requested pre-login streaming setup."
+    set_config virtual_display_backend hermes_kms || return 1
+  fi
+  account=$(id -un)
+  if ! id -nG "$account" | tr ' ' '\n' | grep -Fxq input; then
+    as_root usermod -aG input "$account" || return 1
+  fi
 
   if systemctl is-enabled --quiet sddm 2>/dev/null; then
     explain <<'EOF'
@@ -1277,11 +1739,17 @@ CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --loc
 EOF
       as_root install -Dm644 "$dropin" /etc/sddm.conf.d/10-hermes-wayland.conf
     fi
-  else
-    notes+=("Streaming the login screen has only been run with SDDM; check that your display manager's greeter lights a new display by itself.")
   fi
+  # The CLI returns 1 both for a successful enable with missing readiness
+  # checks and for an enable failure. Check the resulting unit before claiming
+  # success; a group change or a fresh module can still need a reboot.
+  if ! run hermes --prelogin enable && ! prelogin_unit_enabled; then
+    notes+=("Hermes did not enable pre-login startup; inspect 'hermes --prelogin status'.")
+    return 0
+  fi
+  need_reboot=1
   did_prelogin=1
-  ok "Hermes will start at boot. 'hermes --prelogin status' lists anything still in the way."
+  ok "Hermes is configured to start at boot. Reboot, then run 'hermes --prelogin status' and test from a paired client at the login screen."
 }
 
 enable_service() {
@@ -1375,15 +1843,15 @@ post_install_checks() {
 
 summary() {
   step "Done"
+  if [ "$DRY_RUN" = 1 ]; then
+    info "Dry-run completed; no packages or configuration were changed."
+    return 0
+  fi
   if [ "$MODE" = update ]; then
-    if [ "$DRY_RUN" = 1 ]; then
-      info "Dry-run completed; no packages or configuration were changed."
-    else
-      info "Update summary (1=updated; 0=unchanged/skipped): Hermes=$updated_hermes KMS=$updated_kms Gamescope=$updated_gamescope EVDI=$updated_evdi"
-    fi
+    info "Update summary (1=updated; 0=unchanged/skipped): Hermes=$updated_hermes KMS=$updated_kms Gamescope=$updated_gamescope EVDI=$updated_evdi"
   fi
   info "Web UI: https://localhost:47990 (create a username and password on first visit)."
-  [ "$kms_ready" = 1 ] && info "Hermes-KMS: available for this kernel."
+  [ "$kms_ready" = 1 ] && info "Hermes-KMS: DKMS installed for this kernel."
   [ "$did_kwin_virtual" = 1 ] && info "KWin virtual desktop: enabled (needs KDE Plasma 6 Wayland)."
   [ "$did_broker" = 1 ] && info "Private-seat brokers: configured."
   [ "$did_isolated" = 1 ] && info "Gamescope application isolation: configured."
@@ -1391,7 +1859,7 @@ summary() {
   [ "$did_card_broker" = 1 ] && info "Card broker: enabled."
   [ "$did_session_broker" = 1 ] && info "Session broker: enabled (one Unix account per client)."
   [ "$did_gamescope" = 1 ] && info "Gamescope for Hermes: installed."
-  [ "$did_prelogin" = 1 ] && info "Login screen streaming: enabled."
+  [ "$did_prelogin" = 1 ] && info "Login screen streaming: configured; verify readiness after reboot."
   local note
   for note in ${notes[@]+"${notes[@]}"}; do
     warn "$note"
@@ -1465,6 +1933,7 @@ update_hermes() {
 # downgrade a newer driver just because Hermes itself was updated.
 update_kms() {
   step "Update existing Hermes-KMS"
+  keep_installed_kms_main && return 0
   local current core_version relation headers assets url broker_url
   local core_file broker_file broker_version native_version src
   current=$(kms_installed_version || true)
@@ -1735,6 +2204,7 @@ main() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --update | --upgrade) MODE=update ;;
+      --prelogin-access) MODE=prelogin-access ;;
       --nightly) CHANNEL=nightly ;;
       --yes | -y) ASSUME_YES=1 ;;
       --dry-run) DRY_RUN=1 ;;
@@ -1752,6 +2222,17 @@ main() {
 
   printf '%sHermes installer / updater%s\n' "$bold" "$reset"
   [ "$DRY_RUN" = 1 ] && warn "Dry run: commands are shown, not run."
+  if [ "$MODE" = prelogin-access ]; then
+    [ "$(uname -s)" = Linux ] || die "this setup is for Linux."
+    [ "$(id -u)" -ne 0 ] || die "run this as the Hermes account. The script uses sudo to install the host access rule."
+    if [ "$DRY_RUN" = 0 ]; then
+      command -v sudo >/dev/null || die "sudo is required."
+      command -v udevadm >/dev/null || die "udevadm is required."
+    fi
+    workdir=$(mktemp -d -t hermes-install.XXXXXX)
+    configure_prelogin_render_access || die "could not configure Hermes-KMS host render access."
+    return 0
+  fi
   preflight
   if [ "$MODE" = update ]; then
     run_updater

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 // local includes
 #include "crypto.h"
@@ -21,6 +22,9 @@
 // Resolve circular dependencies
 namespace stream {
   struct session_t;
+  namespace session {
+    struct video_traffic_t;
+  }
 }
 
 namespace input {
@@ -86,6 +90,8 @@ namespace rtsp_stream {
     std::string isolated_seat_id;
     std::string drm_device_path;
     std::string wayland_display;
+    /// Private Wayland endpoint for KWin input, including a DRM-captured desktop.
+    std::string kwin_input_socket;
     std::string kwin_wayland_socket;
     std::string kwin_pipewire_socket;
     uint32_t scale_factor;
@@ -140,6 +146,8 @@ namespace rtsp_stream {
 
   std::list<std::string>
   get_all_session_uuids();
+
+  std::vector<stream::session::video_traffic_t> session_video_traffic();
 
   /** Terminates only the session associated with a paired client. */
   bool terminate_session(const std::string_view &uuid);
